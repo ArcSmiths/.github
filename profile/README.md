@@ -27,8 +27,6 @@
 
 ### Products
 
-- **[Keepfork](https://keepfork.app)** — a white-label ordering platform that gives restaurants
-  and retailers their own branded storefront, without the 15–30% fees. _In development._
 - **Stillworld** — an original game built in Godot. _In development._
 - …plus general software and client work. More in the works.
 
