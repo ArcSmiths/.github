@@ -149,6 +149,16 @@ jobs:
           JSON
           echo "path=$RUNNER_TEMP/arcsmiths-ocr-rules.json" >> "$GITHUB_OUTPUT"
 
+      - name: Configure writable npm global prefix
+        if: ${{ steps.cfg.outputs.enabled == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_prefix="$RUNNER_TEMP/ocr-npm"
+          mkdir -p "$npm_prefix/bin"
+          echo "NPM_CONFIG_PREFIX=$npm_prefix" >> "$GITHUB_ENV"
+          echo "$npm_prefix/bin" >> "$GITHUB_PATH"
+
       - name: Run OpenCodeReview (OpenAI)
         if: ${{ steps.cfg.outputs.enabled == 'true' && steps.cfg.outputs.provider_selected == 'openai' }}
         uses: alibaba/open-code-review@8cabd5732ba1090ea3aebf10251be1629333c660 # v1.14.8
