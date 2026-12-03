@@ -8,7 +8,7 @@ on:
         type: string
         default: 'auto'
       model:
-        description: Optional model override (empty chooses gpt-5.4 for OpenAI or gemini-2.5-pro for Gemini)
+        description: Optional model override (empty chooses gpt-5.4 for OpenAI or gemini-3-flash-preview for Gemini)
         type: string
         default: ''
       effort:
@@ -126,7 +126,7 @@ jobs:
             esac
           else
             llm_url="https://generativelanguage.googleapis.com/v1beta/openai"
-            llm_model="${MODEL_INPUT:-gemini-2.5-pro}"
+            llm_model="${MODEL_INPUT:-gemini-3-flash-preview}"
             llm_protocol="openai"
             llm_extra_body="{}"
           fi
