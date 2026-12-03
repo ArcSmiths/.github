@@ -16,7 +16,7 @@ on:
         type: string
         default: 'medium'
       reasoning-effort:
-        description: OpenAI reasoning_effort (minimal, low, medium, high, max, or empty)
+        description: OpenAI Responses reasoning.effort (none, minimal, low, medium, high, xhigh, or empty)
         type: string
         default: 'medium'
       max-tokens-budget:
@@ -110,20 +110,34 @@ jobs:
           if [ "$selected" = "openai" ]; then
             llm_url="https://api.openai.com/v1"
             llm_model="${MODEL_INPUT:-gpt-5.4}"
-            llm_reasoning="${REASONING_INPUT:-medium}"
+            llm_protocol="openai-responses"
+            reasoning_norm="$(printf '%s' "$REASONING_INPUT" | tr '[:upper:]' '[:lower:]')"
+            case "$reasoning_norm" in
+              "")
+                llm_extra_body="{}"
+                ;;
+              none|minimal|low|medium|high|xhigh)
+                llm_extra_body="{\"reasoning\":{\"effort\":\"$reasoning_norm\"}}"
+                ;;
+              *)
+                echo "::error::Unsupported reasoning-effort '$REASONING_INPUT' (expected empty, none, minimal, low, medium, high, or xhigh)"
+                exit 1
+                ;;
+            esac
           else
             llm_url="https://generativelanguage.googleapis.com/v1beta/openai"
             llm_model="${MODEL_INPUT:-gemini-2.5-pro}"
-            llm_reasoning=""
+            llm_protocol="openai"
+            llm_extra_body="{}"
           fi
 
           echo "enabled=true" >> "$GITHUB_OUTPUT"
           echo "provider_selected=$selected" >> "$GITHUB_OUTPUT"
           echo "llm_url=$llm_url" >> "$GITHUB_OUTPUT"
-          echo "llm_protocol=openai" >> "$GITHUB_OUTPUT"
+          echo "llm_protocol=$llm_protocol" >> "$GITHUB_OUTPUT"
           echo "llm_model=$llm_model" >> "$GITHUB_OUTPUT"
-          echo "llm_reasoning_effort=$llm_reasoning" >> "$GITHUB_OUTPUT"
-          echo "Using provider=$selected model=$llm_model"
+          echo "llm_extra_body=$llm_extra_body" >> "$GITHUB_OUTPUT"
+          echo "Using provider=$selected protocol=$llm_protocol model=$llm_model"
 
       - name: Stage default organization review rules
         id: rules
@@ -168,8 +182,8 @@ jobs:
           llm_model: ${{ steps.cfg.outputs.llm_model }}
           llm_use_anthropic: 'false'
           llm_protocol: ${{ steps.cfg.outputs.llm_protocol }}
-          llm_extra_body: '{}'
-          llm_reasoning_effort: ${{ steps.cfg.outputs.llm_reasoning_effort }}
+          llm_extra_body: ${{ steps.cfg.outputs.llm_extra_body }}
+          llm_reasoning_effort: ''
           ocr_version: '1.14.8'
           effort: ${{ inputs.effort }}
           max_tokens_budget: ${{ inputs.max-tokens-budget }}
@@ -194,7 +208,7 @@ jobs:
           llm_model: ${{ steps.cfg.outputs.llm_model }}
           llm_use_anthropic: 'false'
           llm_protocol: ${{ steps.cfg.outputs.llm_protocol }}
-          llm_extra_body: '{}'
+          llm_extra_body: ${{ steps.cfg.outputs.llm_extra_body }}
           llm_reasoning_effort: ''
           ocr_version: '1.14.8'
           effort: ${{ inputs.effort }}
