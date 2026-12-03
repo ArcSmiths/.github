@@ -1,0 +1,14 @@
+{
+  "rules": [
+    {
+      "path": "*",
+      "rule": "Focus on high-signal production defects only. Flag: (1) authentication, authorization, RLS, or tenant-isolation bypasses; (2) money, pricing, billing, tax, or webhook idempotency bugs; (3) leaked secrets, unsafe GitHub Actions shell interpolation, or missing fork-PR guards; (4) unhandled errors, silent data loss, or destructive database migrations without safety guards; (5) UI regressions that break mobile viewports, clip primary CTAs, create horizontal overflow, or break accessibility basics. Skip trivial style nits and ungrounded speculation.",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*",
+      "rule": "Focus on high-signal production defects only. Flag: (1) authentication, authorization, RLS, or tenant-isolation bypasses; (2) money, pricing, billing, tax, or webhook idempotency bugs; (3) leaked secrets, unsafe GitHub Actions shell interpolation, or missing fork-PR guards; (4) unhandled errors, silent data loss, or destructive database migrations without safety guards; (5) UI regressions that break mobile viewports, clip primary CTAs, create horizontal overflow, or break accessibility basics. Skip trivial style nits and ungrounded speculation.",
+      "merge_system_rule": true
+    }
+  ]
+}

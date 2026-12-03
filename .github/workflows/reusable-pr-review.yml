@@ -1,0 +1,202 @@
+name: Reusable AI PR Code Review
+
+on:
+  workflow_call:
+    inputs:
+      provider:
+        description: LLM provider override (auto, openai, or gemini)
+        type: string
+        default: 'auto'
+      model:
+        description: Optional model override (empty chooses gpt-5.4 for OpenAI or gemini-2.5-pro for Gemini)
+        type: string
+        default: ''
+      effort:
+        description: OpenCodeReview effort preset (low, medium, or high)
+        type: string
+        default: 'medium'
+      reasoning-effort:
+        description: OpenAI reasoning_effort (minimal, low, medium, high, max, or empty)
+        type: string
+        default: 'medium'
+      max-tokens-budget:
+        description: Total token cap per review run
+        type: string
+        default: '200000'
+      route-severity-below:
+        description: Route findings at or below this severity into the sticky summary comment
+        type: string
+        default: 'low'
+      route-categories:
+        description: Comma-separated finding categories routed into the sticky summary comment
+        type: string
+        default: 'style,documentation'
+      rule-path:
+        description: Optional repo-relative JSON rules path overriding the default org rule set
+        type: string
+        default: ''
+      full-review:
+        description: Force full merge-base review instead of incremental checkpoint range
+        type: boolean
+        default: false
+      runner:
+        description: JSON runner label spec (defaults to GitHub-hosted ubuntu-latest)
+        type: string
+        default: '"ubuntu-latest"'
+    secrets:
+      OPENAI_API_KEY:
+        required: false
+      GEMINI_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-code-review:
+    name: AI PR Code Review
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 25
+    steps:
+      - name: Resolve LLM provider and verify credentials
+        id: cfg
+        env:
+          OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PROVIDER_INPUT: ${{ inputs.provider }}
+          MODEL_INPUT: ${{ inputs.model }}
+          REASONING_INPUT: ${{ inputs.reasoning-effort }}
+        run: |
+          set -euo pipefail
+          provider="$(printf '%s' "$PROVIDER_INPUT" | tr '[:upper:]' '[:lower:]')"
+          selected=""
+          case "$provider" in
+            openai)
+              if [ -n "$OPENAI_KEY" ]; then
+                selected="openai"
+              fi
+              ;;
+            gemini)
+              if [ -n "$GEMINI_KEY" ]; then
+                selected="gemini"
+              fi
+              ;;
+            auto|"")
+              if [ -n "$OPENAI_KEY" ]; then
+                selected="openai"
+              elif [ -n "$GEMINI_KEY" ]; then
+                selected="gemini"
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported provider '$PROVIDER_INPUT' (expected auto, openai, or gemini)"
+              exit 1
+              ;;
+          esac
+
+          if [ -z "$selected" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "provider_selected=" >> "$GITHUB_OUTPUT"
+            {
+              echo "### AI PR Code Review skipped"
+              echo ""
+              echo "Configure organization or repository secret \`OPENAI_API_KEY\` or \`GEMINI_API_KEY\` to enable automated OpenCodeReview PR comments."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$selected" = "openai" ]; then
+            llm_url="https://api.openai.com/v1"
+            llm_model="${MODEL_INPUT:-gpt-5.4}"
+            llm_reasoning="${REASONING_INPUT:-medium}"
+          else
+            llm_url="https://generativelanguage.googleapis.com/v1beta/openai"
+            llm_model="${MODEL_INPUT:-gemini-2.5-pro}"
+            llm_reasoning=""
+          fi
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "provider_selected=$selected" >> "$GITHUB_OUTPUT"
+          echo "llm_url=$llm_url" >> "$GITHUB_OUTPUT"
+          echo "llm_protocol=openai" >> "$GITHUB_OUTPUT"
+          echo "llm_model=$llm_model" >> "$GITHUB_OUTPUT"
+          echo "llm_reasoning_effort=$llm_reasoning" >> "$GITHUB_OUTPUT"
+          echo "Using provider=$selected model=$llm_model"
+
+      - name: Stage default organization review rules
+        id: rules
+        if: ${{ steps.cfg.outputs.enabled == 'true' && inputs.rule-path == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'JSON' > "$RUNNER_TEMP/arcsmiths-ocr-rules.json"
+          {
+            "rules": [
+              {
+                "path": "*",
+                "rule": "Focus on high-signal production defects only. Flag: (1) authentication, authorization, RLS, or tenant-isolation bypasses; (2) money, pricing, billing, tax, or webhook idempotency bugs; (3) leaked secrets, unsafe GitHub Actions shell interpolation, or missing fork-PR guards; (4) unhandled errors, silent data loss, or destructive database migrations without safety guards; (5) UI regressions that break mobile viewports, clip primary CTAs, create horizontal overflow, or break accessibility basics. Skip trivial style nits and ungrounded speculation.",
+                "merge_system_rule": true
+              },
+              {
+                "path": "**/*",
+                "rule": "Focus on high-signal production defects only. Flag: (1) authentication, authorization, RLS, or tenant-isolation bypasses; (2) money, pricing, billing, tax, or webhook idempotency bugs; (3) leaked secrets, unsafe GitHub Actions shell interpolation, or missing fork-PR guards; (4) unhandled errors, silent data loss, or destructive database migrations without safety guards; (5) UI regressions that break mobile viewports, clip primary CTAs, create horizontal overflow, or break accessibility basics. Skip trivial style nits and ungrounded speculation.",
+                "merge_system_rule": true
+              }
+            ]
+          }
+          JSON
+          echo "path=$RUNNER_TEMP/arcsmiths-ocr-rules.json" >> "$GITHUB_OUTPUT"
+
+      - name: Run OpenCodeReview (OpenAI)
+        if: ${{ steps.cfg.outputs.enabled == 'true' && steps.cfg.outputs.provider_selected == 'openai' }}
+        uses: alibaba/open-code-review@8cabd5732ba1090ea3aebf10251be1629333c660 # v1.14.8
+        with:
+          llm_url: ${{ steps.cfg.outputs.llm_url }}
+          llm_auth_token: ${{ secrets.OPENAI_API_KEY }}
+          llm_model: ${{ steps.cfg.outputs.llm_model }}
+          llm_use_anthropic: 'false'
+          llm_protocol: ${{ steps.cfg.outputs.llm_protocol }}
+          llm_extra_body: '{}'
+          llm_reasoning_effort: ${{ steps.cfg.outputs.llm_reasoning_effort }}
+          ocr_version: '1.14.8'
+          effort: ${{ inputs.effort }}
+          max_tokens_budget: ${{ inputs.max-tokens-budget }}
+          sticky_summary: 'true'
+          incremental: 'true'
+          checkpoint_range: 'true'
+          full_review: ${{ inputs.full-review && 'true' || 'false' }}
+          resolve_outdated: 'false'
+          route_severity_below: ${{ inputs.route-severity-below }}
+          route_categories: ${{ inputs.route-categories }}
+          rule: ${{ inputs.rule-path != '' && inputs.rule-path || steps.rules.outputs.path }}
+          stream_progress: 'true'
+          upload_artifacts: 'true'
+          github_token: ${{ github.token }}
+
+      - name: Run OpenCodeReview (Gemini)
+        if: ${{ steps.cfg.outputs.enabled == 'true' && steps.cfg.outputs.provider_selected == 'gemini' }}
+        uses: alibaba/open-code-review@8cabd5732ba1090ea3aebf10251be1629333c660 # v1.14.8
+        with:
+          llm_url: ${{ steps.cfg.outputs.llm_url }}
+          llm_auth_token: ${{ secrets.GEMINI_API_KEY }}
+          llm_model: ${{ steps.cfg.outputs.llm_model }}
+          llm_use_anthropic: 'false'
+          llm_protocol: ${{ steps.cfg.outputs.llm_protocol }}
+          llm_extra_body: '{}'
+          llm_reasoning_effort: ''
+          ocr_version: '1.14.8'
+          effort: ${{ inputs.effort }}
+          max_tokens_budget: ${{ inputs.max-tokens-budget }}
+          sticky_summary: 'true'
+          incremental: 'true'
+          checkpoint_range: 'true'
+          full_review: ${{ inputs.full-review && 'true' || 'false' }}
+          resolve_outdated: 'false'
+          route_severity_below: ${{ inputs.route-severity-below }}
+          route_categories: ${{ inputs.route-categories }}
+          rule: ${{ inputs.rule-path != '' && inputs.rule-path || steps.rules.outputs.path }}
+          stream_progress: 'true'
+          upload_artifacts: 'true'
+          github_token: ${{ github.token }}

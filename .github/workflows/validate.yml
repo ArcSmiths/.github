@@ -1,0 +1,40 @@
+name: Validate organization workflows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Validate workflow YAML and JSON configs
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+
+          root = pathlib.Path(".")
+          ocr_rules = json.loads((root / ".github" / "ocr-rules.json").read_text())
+          assert isinstance(ocr_rules.get("rules"), list) and len(ocr_rules["rules"]) >= 1
+
+          wf_text = (root / ".github" / "workflows" / "reusable-pr-review.yml").read_text()
+          if yaml is not None:
+              for path in sorted((root / ".github" / "workflows").glob("*.yml")):
+                  data = yaml.safe_load(path.read_text())
+                  assert isinstance(data, dict), f"Invalid YAML in {path}"
+                  print(f"Validated YAML: {path}")
+
+          for rule_entry in ocr_rules["rules"]:
+              assert rule_entry["rule"] in wf_text, "Default inline OCR rule drifted from .github/ocr-rules.json"
+          print("Validated .github/ocr-rules.json parity")
+          PY
