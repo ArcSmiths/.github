@@ -26,13 +26,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.x
       - name: Type-check Deno entrypoints
+        env:
+          FUNCTIONS_GLOB: ${{ inputs.functions-glob }}
         run: |
           fail=0
-          for f in ${{ inputs.functions-glob }}; do
+          for f in $FUNCTIONS_GLOB; do
             [ -f "$f" ] || continue
             echo "Checking $f"
             deno check --node-modules-dir=auto "$f" || fail=1
@@ -40,4 +42,14 @@ jobs:
           exit $fail
       - name: Run Deno unit tests
         if: inputs.test-paths != ''
-        run: deno test --node-modules-dir=auto ${{ inputs.test-paths }}
+        env:
+          TEST_PATHS: ${{ inputs.test-paths }}
+        run: |
+          read -r -a paths <<< "$TEST_PATHS"
+          for p in "${paths[@]}"; do
+            if [[ "$p" == -* ]]; then
+              echo "Invalid test path option: $p" >&2
+              exit 1
+            fi
+          done
+          deno test --node-modules-dir=auto "${paths[@]}"

@@ -1,0 +1,361 @@
+name: Reusable Godot mobile release
+on:
+  workflow_call:
+    inputs:
+      app-slug:
+        type: string
+        required: true
+      ios-bundle-id:
+        type: string
+        required: true
+      apple-app-id:
+        type: string
+        required: true
+      android-package:
+        type: string
+        required: true
+      working-directory:
+        type: string
+        default: .
+      ios-profile-name:
+        type: string
+        default: ''
+      keystore-properties-filename:
+        type: string
+        default: ''
+      submit-to-production:
+        type: boolean
+        default: true
+      dry-run:
+        type: boolean
+        default: false
+      require-production-apns:
+        type: boolean
+        default: false
+      strip-integration-test:
+        type: boolean
+        default: true
+      screenshots-manifest:
+        type: string
+        default: ''
+      capture-screenshots-command:
+        type: string
+        default: ''
+      linux-runner:
+        type: string
+        default: '["self-hosted","linux","x64","arcsmiths-ci"]'
+      macos-runner:
+        type: string
+        default: '"macos-26"'
+      toolkit-ref:
+        type: string
+        required: true
+      ios-build-settings:
+        type: string
+        default: ''
+      ios-required-info-plist:
+        type: string
+        default: ''
+      min-ios-sdk-major:
+        type: number
+        default: 26
+      godot-version:
+        type: string
+        default: '4.6.3'
+      ios-export-preset:
+        type: string
+        default: iOS
+      android-export-preset:
+        type: string
+        default: Android Release (AAB)
+      export-presets-template:
+        type: string
+        default: ''
+      pre-ios-export-command:
+        type: string
+        default: ''
+      ios-export-command:
+        type: string
+        default: ''
+      post-ios-export-command:
+        type: string
+        default: ''
+    secrets:
+      ASC_KEY_ID:
+        required: false
+      ASC_ISSUER_ID:
+        required: false
+      ASC_KEY_P8_BASE64:
+        required: false
+      IOS_DIST_P12_BASE64:
+        required: false
+      IOS_DIST_P12_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PROPERTIES:
+        required: false
+      ANDROID_GOOGLE_SERVICES_JSON:
+        required: false
+      PLAY_SERVICE_ACCOUNT_JSON:
+        required: false
+      GEMINI_API_KEY:
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: mobile-release-${{ inputs.app-slug }}
+  cancel-in-progress: false
+jobs:
+  plan-release:
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+      (inputs.dry-run && github.event_name == 'workflow_dispatch'))
+    outputs:
+      toolkit-sha: ${{ steps.toolkit.outputs.sha }}
+    runs-on: ${{ fromJSON(inputs.linux-runner) }}
+    timeout-minutes: 25
+    steps:
+    - name: Prepare isolated release workspace
+      run: |
+        workspace="$(mktemp -d "$RUNNER_TEMP/mobile-release.XXXXXX")"
+        printf 'RELEASE_WORK=%s\n' "$workspace" >> "$GITHUB_ENV"
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+        path: source
+    - name: Check out ArcSmiths release tools
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: ArcSmiths/.github
+        ref: ${{ inputs.toolkit-ref }}
+        path: release-tools
+        persist-credentials: false
+    - name: Resolve release toolkit commit
+      id: toolkit
+      env:
+        TOOLKIT_REF: ${{ inputs.toolkit-ref }}
+      run: |
+        if [[ ! "$TOOLKIT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "toolkit-ref must be a full 40-character commit SHA" >&2
+          exit 1
+        fi
+        resolved="$(git -C release-tools rev-parse HEAD)"
+        if [[ "$resolved" != "$TOOLKIT_REF" ]]; then
+          echo "Checked-out release-tools SHA ($resolved) != toolkit-ref ($TOOLKIT_REF)" >&2
+          exit 1
+        fi
+        printf 'sha=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: '3.12'
+    - name: Install screenshot renderer
+      run: python -m pip install Pillow==11.3.0
+    - name: Plan versions and prepare release media
+      env:
+        DRY_RUN: ${{ inputs.dry-run }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GITHUB_TOKEN: ${{ github.token }}
+        ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        RELEASE_BASE: ${{ github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
+        RELEASE_DIRECTORY: ${{ inputs.working-directory }}
+        APPLE_APP_ID: ${{ inputs.apple-app-id }}
+        IOS_BUNDLE_ID: ${{ inputs.ios-bundle-id }}
+        IOS_PROFILE_NAME: ${{ inputs.ios-profile-name }}
+        ANDROID_PACKAGE: ${{ inputs.android-package }}
+        STRIP_INTEGRATION_TEST: ${{ inputs.strip-integration-test }}
+        REQUIRE_PRODUCTION_APNS: ${{ inputs.require-production-apns }}
+        KEYSTORE_PROPERTIES_FILENAME: ${{ inputs.keystore-properties-filename }}
+        IOS_PRESET: ${{ inputs.ios-export-preset }}
+        ANDROID_PRESET: ${{ inputs.android-export-preset }}
+        EXPORT_PRESETS_TEMPLATE: ${{ inputs.export-presets-template }}
+        SCREENSHOTS_MANIFEST: ${{ inputs.screenshots-manifest }}
+        CAPTURE_COMMAND: ${{ inputs.capture-screenshots-command }}
+      run: python release-tools/scripts/mobile-release/ci_release.py plan godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/plan"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.app-slug }}-release-plan
+        path: ${{ env.RELEASE_WORK }}/plan/
+        if-no-files-found: error
+    - name: Clean release workspace
+      if: always()
+      run: |
+        if [[ -n "${RELEASE_WORK:-}" && "$RELEASE_WORK" == "$RUNNER_TEMP"/mobile-release.* ]]; then
+          rm -rf -- "$RELEASE_WORK"
+        fi
+  android-release:
+    needs: plan-release
+    runs-on: ${{ fromJSON(inputs.linux-runner) }}
+    timeout-minutes: 100
+    env:
+      RELEASE_DIRECTORY: ${{ inputs.working-directory }}
+      APPLE_APP_ID: ${{ inputs.apple-app-id }}
+      IOS_BUNDLE_ID: ${{ inputs.ios-bundle-id }}
+      IOS_PROFILE_NAME: ${{ inputs.ios-profile-name }}
+      ANDROID_PACKAGE: ${{ inputs.android-package }}
+      STRIP_INTEGRATION_TEST: ${{ inputs.strip-integration-test }}
+      REQUIRE_PRODUCTION_APNS: ${{ inputs.require-production-apns }}
+      KEYSTORE_PROPERTIES_FILENAME: ${{ inputs.keystore-properties-filename }}
+      IOS_PRESET: ${{ inputs.ios-export-preset }}
+      ANDROID_PRESET: ${{ inputs.android-export-preset }}
+      EXPORT_PRESETS_TEMPLATE: ${{ inputs.export-presets-template }}
+    steps:
+    - name: Prepare isolated release workspace
+      run: |
+        workspace="$(mktemp -d "$RUNNER_TEMP/mobile-release.XXXXXX")"
+        printf 'RELEASE_WORK=%s\n' "$workspace" >> "$GITHUB_ENV"
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+        path: source
+    - name: Check out ArcSmiths release tools
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: ArcSmiths/.github
+        ref: ${{ needs.plan-release.outputs.toolkit-sha }}
+        path: release-tools
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: ${{ inputs.app-slug }}-release-plan
+        path: ${{ env.RELEASE_WORK }}/plan
+    - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+      with:
+        distribution: temurin
+        java-version: '17'
+    - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+      with:
+        packages: >-
+          platform-tools
+          build-tools;35.0.0
+          platforms;android-34
+          platforms;android-35
+          platforms;android-36
+          ndk;28.2.13676358
+    - name: Install Godot and export templates
+      env:
+        GODOT_VERSION: ${{ inputs.godot-version }}
+      run: bash release-tools/scripts/mobile-release/install_godot.sh
+    - name: Build signed release
+      env:
+        ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        ANDROID_KEYSTORE_PROPERTIES: ${{ secrets.ANDROID_KEYSTORE_PROPERTIES }}
+        ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+      run: python release-tools/scripts/mobile-release/ci_release.py build godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/output" android "$RELEASE_WORK/plan"
+    - name: Verify signed release
+      run: python release-tools/scripts/mobile-release/ci_release.py verify godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/output" android "$RELEASE_WORK/plan"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.app-slug }}-android
+        path: ${{ env.RELEASE_WORK }}/output/
+        if-no-files-found: error
+    - name: Submit verified release
+      env:
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GITHUB_TOKEN: ${{ github.token }}
+        PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        SUBMIT_TO_PRODUCTION: ${{ inputs.submit-to-production }}
+      run: python release-tools/scripts/mobile-release/ci_release.py submit godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/output" android "$RELEASE_WORK/plan"
+    - name: Clean release workspace
+      if: always()
+      run: |
+        if [[ -n "${RELEASE_WORK:-}" && "$RELEASE_WORK" == "$RUNNER_TEMP"/mobile-release.* ]]; then
+          rm -rf -- "$RELEASE_WORK"
+        fi
+  ios-release:
+    needs: plan-release
+    runs-on: ${{ fromJSON(inputs.macos-runner) }}
+    timeout-minutes: 100
+    env:
+      RELEASE_DIRECTORY: ${{ inputs.working-directory }}
+      APPLE_APP_ID: ${{ inputs.apple-app-id }}
+      IOS_BUNDLE_ID: ${{ inputs.ios-bundle-id }}
+      IOS_PROFILE_NAME: ${{ inputs.ios-profile-name }}
+      ANDROID_PACKAGE: ${{ inputs.android-package }}
+      STRIP_INTEGRATION_TEST: ${{ inputs.strip-integration-test }}
+      REQUIRE_PRODUCTION_APNS: ${{ inputs.require-production-apns }}
+      KEYSTORE_PROPERTIES_FILENAME: ${{ inputs.keystore-properties-filename }}
+      IOS_PRESET: ${{ inputs.ios-export-preset }}
+      ANDROID_PRESET: ${{ inputs.android-export-preset }}
+      EXPORT_PRESETS_TEMPLATE: ${{ inputs.export-presets-template }}
+      PRE_IOS_EXPORT_COMMAND: ${{ inputs.pre-ios-export-command }}
+      IOS_EXPORT_COMMAND: ${{ inputs.ios-export-command }}
+      POST_IOS_EXPORT_COMMAND: ${{ inputs.post-ios-export-command }}
+      IOS_BUILD_SETTINGS: ${{ inputs.ios-build-settings }}
+      IOS_REQUIRED_INFO_PLIST: ${{ inputs.ios-required-info-plist }}
+      MIN_IOS_SDK_MAJOR: ${{ inputs.min-ios-sdk-major }}
+    steps:
+    - name: Prepare isolated release workspace
+      run: |
+        workspace="$(mktemp -d "$RUNNER_TEMP/mobile-release.XXXXXX")"
+        printf 'RELEASE_WORK=%s\n' "$workspace" >> "$GITHUB_ENV"
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+        path: source
+    - name: Check out ArcSmiths release tools
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: ArcSmiths/.github
+        ref: ${{ needs.plan-release.outputs.toolkit-sha }}
+        path: release-tools
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: '3.12'
+    - name: Select compatible Xcode for iOS SDK
+      run: python release-tools/scripts/mobile-release/ci_release.py select-xcode godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/output"
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: ${{ inputs.app-slug }}-release-plan
+        path: ${{ env.RELEASE_WORK }}/plan
+    - name: Install Godot and export templates
+      env:
+        GODOT_VERSION: ${{ inputs.godot-version }}
+      run: bash release-tools/scripts/mobile-release/install_godot.sh
+    - name: Build signed release
+      env:
+        ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        IOS_DIST_P12_BASE64: ${{ secrets.IOS_DIST_P12_BASE64 }}
+        IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      run: python release-tools/scripts/mobile-release/ci_release.py build godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/output" ios "$RELEASE_WORK/plan"
+    - name: Verify signed release
+      run: python release-tools/scripts/mobile-release/ci_release.py verify godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/output" ios "$RELEASE_WORK/plan"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.app-slug }}-ios
+        path: ${{ env.RELEASE_WORK }}/output/
+        if-no-files-found: error
+    - name: Submit verified release
+      env:
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GITHUB_TOKEN: ${{ github.token }}
+        ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        SUBMIT_TO_PRODUCTION: ${{ inputs.submit-to-production }}
+      run: python release-tools/scripts/mobile-release/ci_release.py submit godot "source/$RELEASE_DIRECTORY" "$RELEASE_WORK/output" ios "$RELEASE_WORK/plan"
+    - name: Clean release workspace
+      if: always()
+      run: |
+        if [[ -n "${RELEASE_WORK:-}" && "$RELEASE_WORK" == "$RUNNER_TEMP"/mobile-release.* ]]; then
+          rm -rf -- "$RELEASE_WORK"
+        fi

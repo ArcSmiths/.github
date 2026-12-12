@@ -81,8 +81,10 @@ jobs:
       - name: Install dependencies (locked)
         if: inputs.build-command != ''
         working-directory: ${{ inputs.working-directory }}
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
         run: |
-          if [ "${{ inputs.package-manager }}" = "pnpm" ]; then
+          if [ "$PACKAGE_MANAGER" = "pnpm" ]; then
             pnpm install --frozen-lockfile
           else
             npm ci
@@ -91,12 +93,16 @@ jobs:
       - name: Pre-build checks
         if: inputs.pre-build-command != ''
         working-directory: ${{ inputs.working-directory }}
-        run: ${{ inputs.pre-build-command }}
+        env:
+          SITE_COMMAND: ${{ inputs.pre-build-command }}
+        run: bash -eo pipefail -c "$SITE_COMMAND"
 
       - name: Build site
         if: inputs.build-command != ''
         working-directory: ${{ inputs.working-directory }}
-        run: ${{ inputs.build-command }}
+        env:
+          SITE_COMMAND: ${{ inputs.build-command }}
+        run: bash -eo pipefail -c "$SITE_COMMAND"
 
       - name: Stamp __release.json
         working-directory: ${{ inputs.working-directory }}
@@ -126,21 +132,25 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || 'e0296ccd090226cec02e729a888cee14' }}
+          OUT_DIR: ${{ inputs.output-dir }}
+          SITE_SLUG: ${{ inputs.site-slug }}
+          PAGES_PROJECT: ${{ inputs.pages-project }}
+          PAGES_BRANCH: ${{ inputs.pages-branch }}
           SMOKE_URL: ${{ inputs.smoke-url }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             echo "::notice::CLOUDFLARE_API_TOKEN not provided; skipping live deploy."
             exit 0
           fi
-          npx --yes wrangler@4.166.0 pages deploy "${{ inputs.output-dir }}" \
-            --project-name="${{ inputs.pages-project }}" \
-            --branch="${{ inputs.pages-branch }}" \
-            --commit-hash="${{ github.sha }}"
+          npx --yes wrangler@4.166.0 pages deploy "$OUT_DIR" \
+            --project-name="$PAGES_PROJECT" \
+            --branch="$PAGES_BRANCH" \
+            --commit-hash="$GITHUB_SHA"
           if [ -n "$SMOKE_URL" ]; then
             sleep 6
             code=$(curl -s -o /dev/null -w '%{http_code}' "${SMOKE_URL}/")
             test "$code" = "200" || { echo "::error::${SMOKE_URL}/ returned HTTP $code"; exit 1; }
             live_sha=$(curl -fsSL "${SMOKE_URL}/__release.json" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.commit||"")')
-            echo "Live SHA: $live_sha (expected ${{ github.sha }})"
-            test "$live_sha" = "${{ github.sha }}" || { echo "::error::Release SHA mismatch"; exit 1; }
+            echo "Live SHA: $live_sha (expected $GITHUB_SHA)"
+            test "$live_sha" = "$GITHUB_SHA" || { echo "::error::Release SHA mismatch"; exit 1; }
           fi
