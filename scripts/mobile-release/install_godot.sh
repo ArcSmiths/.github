@@ -18,14 +18,46 @@ esac
 
 engine_asset="$binary.zip"
 template_asset="Godot_v$GODOT_VERSION-stable_export_templates.tpz"
+cache_base="${GODOT_CACHE_DIR:-$HOME/.cache/arcsmiths-godot}"
+cache_dir="$cache_base/$GODOT_VERSION"
+
+verify_asset() {
+  local asset="$1"
+  local expected
+  expected="$(awk -v name="$asset" '$2 == name || $2 == "*" name { print; found = 1 } END { if (!found) exit 1 }' SHA512-SUMS.txt)" || return 1
+  [[ -n "$expected" ]] || return 1
+  printf '%s\n' "$expected" | shasum -a 512 -c - >/dev/null
+}
+
 (
   cd "$scratch"
-  for asset in "$engine_asset" "$template_asset" SHA512-SUMS.txt; do
-    curl --fail --silent --show-error --location --retry 3 "$base/$asset" -o "$asset"
-  done
-  for asset in "$engine_asset" "$template_asset"; do
-    awk -v name="$asset" '$2 == name || $2 == "*" name { print; found = 1 } END { if (!found) exit 1 }' SHA512-SUMS.txt | shasum -a 512 -c -
-  done
+  # Always fetch upstream checksums fresh; never trust a cached manifest.
+  curl --fail --silent --show-error --location --retry 3 "$base/SHA512-SUMS.txt" -o SHA512-SUMS.txt
+  cache_hit=false
+  if [[ "${GODOT_USE_CACHE:-false}" == "true" && -f "$cache_dir/$engine_asset" && -f "$cache_dir/$template_asset" ]]; then
+    cp "$cache_dir/$engine_asset" "$cache_dir/$template_asset" .
+    if verify_asset "$engine_asset" && verify_asset "$template_asset"; then
+      cache_hit=true
+    else
+      rm -f -- "$engine_asset" "$template_asset"
+    fi
+  fi
+  if [[ "$cache_hit" != "true" ]]; then
+    for asset in "$engine_asset" "$template_asset"; do
+      curl --fail --silent --show-error --location --retry 3 "$base/$asset" -o "$asset"
+      verify_asset "$asset"
+    done
+    if [[ "${GODOT_USE_CACHE:-false}" == "true" ]]; then
+      mkdir -p "$cache_dir"
+      tmp_cache="$(mktemp -d "$cache_dir.tmp.XXXXXX" 2>/dev/null || true)"
+      if [[ -n "$tmp_cache" ]]; then
+        cp "$engine_asset" "$template_asset" "$tmp_cache/"
+        mv "$tmp_cache/$engine_asset" "$cache_dir/$engine_asset"
+        mv "$tmp_cache/$template_asset" "$cache_dir/$template_asset"
+        rmdir "$tmp_cache"
+      fi
+    fi
+  fi
   unzip -q "$engine_asset"
   unzip -q "$template_asset"
 )

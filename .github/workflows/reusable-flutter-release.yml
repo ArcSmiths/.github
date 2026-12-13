@@ -41,12 +41,18 @@ on:
       capture-screenshots-command:
         type: string
         default: ''
+      plan-runner:
+        type: string
+        default: ''
       linux-runner:
         type: string
         default: '["self-hosted","linux","x64","arcsmiths-ci"]'
       macos-runner:
         type: string
         default: '"macos-26"'
+      use-blacksmith-cache:
+        type: boolean
+        default: false
       toolkit-ref:
         type: string
         required: true
@@ -118,7 +124,7 @@ jobs:
       (inputs.dry-run && github.event_name == 'workflow_dispatch'))
     outputs:
       toolkit-sha: ${{ steps.toolkit.outputs.sha }}
-    runs-on: ${{ fromJSON(inputs.linux-runner) }}
+    runs-on: ${{ fromJSON(inputs.plan-runner || inputs.linux-runner) }}
     timeout-minutes: 25
     steps:
     - name: Prepare isolated release workspace
@@ -248,6 +254,17 @@ jobs:
     - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
       with:
         flutter-version: ${{ inputs.flutter-version }}
+        cache: ${{ runner.os == 'macOS' || runner.environment == 'github-hosted' || inputs.use-blacksmith-cache || startsWith(runner.name, 'blacksmith') }}
+    - name: Cache Android Gradle dependencies
+      if: ${{ runner.environment == 'github-hosted' || inputs.use-blacksmith-cache || startsWith(runner.name, 'blacksmith') }}
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: gradle-android-${{ inputs.app-slug }}-${{ hashFiles('source/**/android/**/*.gradle*', 'source/**/gradle-wrapper.properties') }}
+        restore-keys: |
+          gradle-android-${{ inputs.app-slug }}-
     - name: Build signed release
       env:
         ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -327,6 +344,7 @@ jobs:
     - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
       with:
         flutter-version: ${{ inputs.flutter-version }}
+        cache: ${{ runner.os == 'macOS' || runner.environment == 'github-hosted' || inputs.use-blacksmith-cache || startsWith(runner.name, 'blacksmith') }}
     - name: Build signed release
       env:
         ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}

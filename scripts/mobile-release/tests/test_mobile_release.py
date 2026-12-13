@@ -4,7 +4,10 @@ import http.server
 import io
 import json
 import os
+import platform
 import plistlib
+import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -735,7 +738,8 @@ class MediaTests(Base):
         out_dir = self.root / "out"
         out_dir.mkdir()
         with ci.build_tree(repo / "app") as (root_copy, proj_copy, scratch):
-            with patch.dict(os.environ, env_vars), patch.object(ci.Path, "home", return_value=fake_home), patch.object(
+            with patch.dict(os.environ, {**env_vars, "GRADLE_OPTS": "-Duser.home=/stale -Xmx1G"}), patch.object(
+                    ci.Path, "home", return_value=fake_home), patch.object(
                     ci, "run", side_effect=lambda cmd, **kw: b"SHA256: " + b":".join([b"AA"] * 32)
                     if cmd[0] == "keytool" else subprocess.run(cmd, check=True, capture_output=True).stdout), patch.object(
                     ci, "invoke", side_effect=fake_invoke):
@@ -744,10 +748,24 @@ class MediaTests(Base):
                 gradle_props = (proj_copy / "android/gradle.properties").read_text()
                 self.assertIn("org.gradle.daemon=false", gradle_props)
                 self.assertIn(f"-Duser.home={scratch / 'gradle-home'}", gradle_props)
+                self.assertIn(f"systemProp.user.home={scratch / 'gradle-home'}", gradle_props)
+                user_gradle_props = (scratch / "gradle-user-home/gradle.properties").read_text()
+                self.assertIn(f"systemProp.user.home={scratch / 'gradle-home'}", user_gradle_props)
+                expected_gradle_user_home = str(scratch / "gradle-user-home")
+        # Re-patching an existing gradle.properties replaces any prior systemProp.user.home.
+        existing = self.root / "existing.gradle.properties"
+        existing.write_text("# comment\norg.gradle.jvmargs=-Xmx2G\nsystemProp.user.home=/old/home\n")
+        ci.patch_gradle_properties(existing, self.root / "new-home")
+        patched = existing.read_text().splitlines()
+        self.assertNotIn("systemProp.user.home=/old/home", patched)
+        self.assertIn(f"systemProp.user.home={self.root / 'new-home'}", patched)
+        self.assertIn("org.gradle.daemon=false", patched)
         self.assertEqual(sentinel.read_text(), "existing=preserve\n")
         for _, _, sub_env in captured_envs:
             self.assertNotIn("ENV_FILE_SECRETS", sub_env)
             self.assertNotIn("GITHUB_TOKEN", sub_env)
+            self.assertEqual(sub_env["GRADLE_USER_HOME"], expected_gradle_user_home)
+            self.assertNotIn("/stale", sub_env["GRADLE_OPTS"])
             self.assertIn(f"-Duser.home=", sub_env["GRADLE_OPTS"])
 
     def test_verify_release_head_xcode_selection_and_clean_env(self):
@@ -812,6 +830,141 @@ class MediaTests(Base):
         self.assertEqual(frame_env.get("GEMINI_API_KEY"), "gem-key")
         for secret in ("ASC_KEY_P8_BASE64", "PLAY_SERVICE_ACCOUNT_JSON", "GITHUB_TOKEN"):
             self.assertNotIn(secret, frame_env)
+
+    def test_isolated_gradle_user_home_symlinks_and_cleanup(self):
+        cache_root = self.root / "shared-gradle"
+        (cache_root / "caches").mkdir(parents=True)
+        (cache_root / "wrapper").mkdir(parents=True)
+        (cache_root / "caches/keep.txt").write_text("cached-jar\n")
+        (cache_root / "wrapper/keep.txt").write_text("wrapper-dist\n")
+        (cache_root / "gradle.properties").write_text("systemProp.user.home=/evil/override\n")
+
+        scratch = self.root / "scratch"
+        isolated_home = scratch / "gradle-home"
+        gradle_user_home = ci.prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root)
+        self.assertEqual(stat.S_IMODE(gradle_user_home.stat().st_mode), 0o700)
+        self.assertTrue((gradle_user_home / "caches").is_symlink())
+        self.assertTrue((gradle_user_home / "wrapper").is_symlink())
+        self.assertEqual((gradle_user_home / "caches/keep.txt").read_text(), "cached-jar\n")
+        props_file = gradle_user_home / "gradle.properties"
+        self.assertEqual(stat.S_IMODE(props_file.stat().st_mode), 0o600)
+        self.assertIn(f"systemProp.user.home={isolated_home}", props_file.read_text())
+
+        shutil.rmtree(scratch)
+        self.assertEqual((cache_root / "caches/keep.txt").read_text(), "cached-jar\n")
+        self.assertEqual((cache_root / "wrapper/keep.txt").read_text(), "wrapper-dist\n")
+
+    def test_install_godot_checksum_and_cache_isolation(self):
+        script_path = Path(__file__).resolve().parents[1] / "install_godot.sh"
+        version = "4.7.2"
+        host = platform.system()
+        if host == "Darwin":
+            binary = f"Godot_v{version}-stable_macos.universal"
+        elif host == "Linux":
+            binary = f"Godot_v{version}-stable_linux.x86_64"
+        else:
+            self.skipTest(f"Unsupported test OS {host}")
+
+        engine_asset = f"{binary}.zip"
+        template_asset = f"Godot_v{version}-stable_export_templates.tpz"
+        upstream = self.root / "upstream"
+        upstream.mkdir()
+
+        with zipfile.ZipFile(upstream / engine_asset, "w") as zf:
+            if host == "Darwin":
+                zf.writestr("Godot.app/Contents/MacOS/Godot", "#!/bin/sh\necho ok\n")
+            else:
+                zf.writestr(binary, "#!/bin/sh\necho ok\n")
+
+        android_src_buf = io.BytesIO()
+        with zipfile.ZipFile(android_src_buf, "w") as azf:
+            azf.writestr("config.gradle", "ext {\n    compileSdk : 35,\n    buildTools : '35.0.0'\n}\n")
+        with zipfile.ZipFile(upstream / template_asset, "w") as zf:
+            zf.writestr("templates/version.txt", "4.7.2.stable\n")
+            zf.writestr("templates/android_source.zip", android_src_buf.getvalue())
+
+        bad_engine = upstream / "bad_engine.zip"
+        with zipfile.ZipFile(bad_engine, "w") as zf:
+            zf.writestr("tampered", "bad")
+
+        sums = []
+        for asset_name in (engine_asset, template_asset):
+            digest = hashlib.sha512((upstream / asset_name).read_bytes()).hexdigest()
+            sums.append(f"{digest}  {asset_name}")
+        (upstream / "SHA512-SUMS.txt").write_text("\n".join(sums) + "\n")
+
+        fake_bin = self.root / "fake_bin"
+        fake_bin.mkdir()
+        curl_log = self.root / "curl.log"
+        fake_curl = fake_bin / "curl"
+        fake_curl.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            "url = [a for a in args if a.startswith('http')][-1]\n"
+            "out = args[args.index('-o') + 1]\n"
+            "name = url.rsplit('/', 1)[-1]\n"
+            "with open(os.environ['CURL_LOG'], 'a') as fh:\n"
+            "    fh.write(name + '\\n')\n"
+            "shutil.copyfile(os.path.join(os.environ['UPSTREAM_DIR'], name), out)\n"
+        )
+        fake_curl.chmod(0o755)
+        fake_sdkmanager = fake_bin / "sdkmanager"
+        fake_sdkmanager.write_text("#!/bin/sh\nexit 0\n")
+        fake_sdkmanager.chmod(0o755)
+
+        cache_base = self.root / "godot-cache"
+        cache_dir = cache_base / version
+        cache_dir.mkdir(parents=True)
+        # Seed corrupt engine + valid template + forged cached manifest matching corrupt engine.
+        shutil.copyfile(bad_engine, cache_dir / engine_asset)
+        shutil.copyfile(upstream / template_asset, cache_dir / template_asset)
+        forged_digest = hashlib.sha512(bad_engine.read_bytes()).hexdigest()
+        (cache_dir / "SHA512-SUMS.txt").write_text(f"{forged_digest}  {engine_asset}\n{sums[1]}\n")
+
+        def run_install(run_dir, *, use_cache):
+            run_dir.mkdir(parents=True, exist_ok=True)
+            path_file = run_dir / "github_path.txt"
+            path_file.write_text("")
+            env = dict(os.environ)
+            env.update({
+                "PATH": f"{fake_bin}:{env.get('PATH', '')}",
+                "GODOT_VERSION": version,
+                "GODOT_CACHE_DIR": str(cache_base),
+                "GODOT_USE_CACHE": "true" if use_cache else "false",
+                "RELEASE_WORK": str(run_dir),
+                "GITHUB_PATH": str(path_file),
+                "ANDROID_SDK_ROOT": str(self.root / "android-sdk"),
+                "JAVA_HOME": str(self.root / "jdk"),
+                "CURL_LOG": str(curl_log),
+                "UPSTREAM_DIR": str(upstream),
+            })
+            return subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env)
+
+        # Case A: corrupt cached engine (even with valid cached template & forged cached manifest)
+        # must fail fresh verification and re-download upstream.
+        res_a = run_install(self.root / "work-a", use_cache=True)
+        self.assertEqual(res_a.returncode, 0, res_a.stderr)
+        self.assertEqual(curl_log.read_text().splitlines(), ["SHA512-SUMS.txt", engine_asset, template_asset])
+        self.assertTrue((self.root / "work-a/godot-bin/godot").exists())
+
+        # Case B: GODOT_USE_CACHE=false ignores valid populated cache completely.
+        curl_log.write_text("")
+        res_b = run_install(self.root / "work-b", use_cache=False)
+        self.assertEqual(res_b.returncode, 0, res_b.stderr)
+        self.assertEqual(curl_log.read_text().splitlines(), ["SHA512-SUMS.txt", engine_asset, template_asset])
+
+        # Case C: GODOT_USE_CACHE=true hits valid cache and downloads only fresh SHA512-SUMS.txt.
+        curl_log.write_text("")
+        res_c = run_install(self.root / "work-c", use_cache=True)
+        self.assertEqual(res_c.returncode, 0, res_c.stderr)
+        self.assertEqual(curl_log.read_text().splitlines(), ["SHA512-SUMS.txt"])
+        self.assertTrue((self.root / "work-c/godot-bin/godot").exists())
+
+        # Case D: corrupt upstream engine must fail install even if upstream template is valid.
+        shutil.copyfile(bad_engine, upstream / engine_asset)
+        res_d = run_install(self.root / "work-d", use_cache=False)
+        self.assertNotEqual(res_d.returncode, 0)
 
 
 if __name__ == "__main__":

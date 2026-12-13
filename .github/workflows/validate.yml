@@ -54,3 +54,5 @@ jobs:
           PY
       - name: Test mobile release tooling
         run: python3 -m unittest discover -s scripts/mobile-release/tests -v
+      - name: Test runner router tooling
+        run: python3 -m unittest discover -s scripts/runner-router -p 'test_*.py' -v

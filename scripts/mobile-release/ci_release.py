@@ -295,18 +295,59 @@ def android_signing(scratch):
     return key, lines, properties, env
 
 
+def _escape_properties_value(value):
+    return str(value).replace("\\", "\\\\")
+
+
+def prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root):
+    if "\n" in str(isolated_home) or "\r" in str(isolated_home):
+        raise ReleaseError("Isolated Gradle home path contains disallowed newline")
+    gradle_user_home = scratch / "gradle-user-home"
+    gradle_user_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(gradle_user_home, 0o700)
+    resolved_cache = Path(cache_root).expanduser().resolve()
+    for subdir in ("caches", "wrapper"):
+        target = resolved_cache / subdir
+        target.mkdir(parents=True, exist_ok=True)
+        link = gradle_user_home / subdir
+        if link.is_symlink() or link.exists():
+            if link.is_symlink() or link.is_file():
+                link.unlink()
+            else:
+                shutil.rmtree(link)
+        link.symlink_to(target, target_is_directory=True)
+    # Isolate GRADLE_USER_HOME from ~/.gradle/gradle.properties and ~/.gradle/init.d
+    # while sharing dependency caches via symlinks only.
+    write_secret(
+        gradle_user_home / "gradle.properties",
+        (
+            "org.gradle.daemon=false\n"
+            f"systemProp.user.home={_escape_properties_value(isolated_home)}\n"
+        ).encode("utf-8"),
+    )
+    return gradle_user_home
+
+
 def patch_gradle_properties(path, isolated_home):
+    if "\n" in str(isolated_home) or "\r" in str(isolated_home):
+        raise ReleaseError("Isolated Gradle home path contains disallowed newline")
     lines = path.read_text().splitlines() if path.is_file() else []
     updated = []
     found_jvmargs = False
     found_daemon = False
     user_home_prop = f"-Duser.home={isolated_home}"
+    # Gradle ignores org.gradle.jvmargs -Duser.home when org.gradle.daemon=false;
+    # systemProp.user.home sets System.getProperty("user.home") in the launcher JVM.
+    system_prop_line = f"systemProp.user.home={_escape_properties_value(isolated_home)}"
     for line in lines:
         stripped = line.lstrip()
-        if not stripped.startswith("#") and re.match(r"\s*org\.gradle\.daemon\s*=", line):
+        is_comment = stripped.startswith(("#", "!"))
+        if not is_comment and re.match(r"\s*org\.gradle\.daemon\s*=", line):
             updated.append("org.gradle.daemon=false")
             found_daemon = True
-        elif not stripped.startswith("#") and re.match(r"\s*org\.gradle\.jvmargs\s*=", line):
+        elif not is_comment and re.match(r"\s*systemProp\.user\.home\s*=", line):
+            continue
+        elif not is_comment and re.match(r"\s*org\.gradle\.jvmargs\s*=", line):
             _, _, value = line.partition("=")
             tokens = [t for t in shlex.split(value) if not t.startswith("-Duser.home=")]
             tokens.append(user_home_prop)
@@ -318,6 +359,7 @@ def patch_gradle_properties(path, isolated_home):
         updated.append("org.gradle.daemon=false")
     if not found_jvmargs:
         updated.append(f"org.gradle.jvmargs={user_home_prop}")
+    updated.append(system_prop_line)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(updated) + "\n")
 
@@ -418,9 +460,15 @@ def build_android(engine, root, project, scratch, output, version, build):
         isolated_props = inside(isolated_home, filename)
         isolated_props.parent.mkdir(parents=True, exist_ok=True)
         write_secret(isolated_props, payload)
-        env["GRADLE_USER_HOME"] = env.get("GRADLE_USER_HOME") or str(Path.home() / ".gradle")
-        existing_opts = env.get("GRADLE_OPTS", "").strip()
-        env["GRADLE_OPTS"] = f"{existing_opts} -Dorg.gradle.daemon=false -Duser.home={isolated_home}".strip()
+        cache_root = Path(env.get("GRADLE_USER_HOME") or (Path.home() / ".gradle")).expanduser().resolve()
+        gradle_user_home = prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root)
+        env["GRADLE_USER_HOME"] = str(gradle_user_home)
+        existing_opts = [
+            tok for tok in shlex.split(env.get("GRADLE_OPTS", ""))
+            if not tok.startswith("-Duser.home=")
+        ]
+        existing_opts.extend(["-Dorg.gradle.daemon=false", f"-Duser.home={isolated_home}"])
+        env["GRADLE_OPTS"] = " ".join(shlex.quote(tok) for tok in existing_opts)
         patch_gradle_properties(project / "android/gradle.properties", isolated_home)
         google = os.getenv("ANDROID_GOOGLE_SERVICES_JSON")
         if google:
