@@ -1081,6 +1081,9 @@ class MediaTests(Base):
         self.assertIn("~/.arcsmiths-gradle/caches", flutter_wf)
         self.assertIn("~/.arcsmiths-gradle/wrapper", flutter_wf)
         self.assertNotIn("~/.gradle/caches", flutter_wf)
+        self.assertIn("android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd", godot_wf)
+        self.assertIn("android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd", flutter_wf)
+        self.assertIn("build-tools;36.0.0", flutter_wf)
 
     def test_install_godot_checksum_and_cache_isolation(self):
         script_path = Path(__file__).resolve().parents[1] / "install_godot.sh"
