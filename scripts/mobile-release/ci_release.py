@@ -363,25 +363,47 @@ def _escape_properties_value(value):
     return str(value).replace("\\", "\\\\")
 
 
-def prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root):
+def prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root, dedicated_home=None):
     if "\n" in str(isolated_home) or "\r" in str(isolated_home):
         raise ReleaseError("Isolated Gradle home path contains disallowed newline")
-    gradle_user_home = scratch / "gradle-user-home"
-    gradle_user_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(gradle_user_home, 0o700)
-    resolved_cache = Path(cache_root).expanduser().resolve()
-    for subdir in ("caches", "wrapper"):
-        target = resolved_cache / subdir
-        target.mkdir(parents=True, exist_ok=True)
-        link = gradle_user_home / subdir
-        if link.is_symlink() or link.exists():
-            if link.is_symlink() or link.is_file():
-                link.unlink()
+    if dedicated_home:
+        gradle_user_home = Path(dedicated_home).expanduser().resolve()
+        if gradle_user_home == (Path.home() / ".gradle").resolve():
+            raise ReleaseError("Dedicated Gradle home must not be ~/.gradle")
+        gradle_user_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(gradle_user_home, 0o700)
+        for subdir in ("caches", "wrapper"):
+            real_dir = gradle_user_home / subdir
+            if real_dir.is_symlink() or (real_dir.exists() and not real_dir.is_dir()):
+                real_dir.unlink()
+            real_dir.mkdir(parents=True, exist_ok=True)
+        for stale in ("gradle.properties", "init.gradle", "init.gradle.kts", "init.d"):
+            target = gradle_user_home / stale
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+    else:
+        gradle_user_home = scratch / "gradle-user-home"
+        gradle_user_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(gradle_user_home, 0o700)
+        resolved_cache = Path(cache_root).expanduser().resolve()
+        # Keep caches as a real directory: Gradle 9.3.1 Kotlin DSL compilation
+        # fails on a cold cache when GRADLE_USER_HOME/caches is symlinked.
+        caches_dir = gradle_user_home / "caches"
+        if caches_dir.is_symlink() or (caches_dir.exists() and not caches_dir.is_dir()):
+            caches_dir.unlink()
+        caches_dir.mkdir(parents=True, exist_ok=True)
+        wrapper_target = resolved_cache / "wrapper"
+        wrapper_target.mkdir(parents=True, exist_ok=True)
+        wrapper_link = gradle_user_home / "wrapper"
+        if wrapper_link.is_symlink() or wrapper_link.exists():
+            if wrapper_link.is_symlink() or wrapper_link.is_file():
+                wrapper_link.unlink()
             else:
-                shutil.rmtree(link)
-        link.symlink_to(target, target_is_directory=True)
-    # Isolate GRADLE_USER_HOME from ~/.gradle/gradle.properties and ~/.gradle/init.d
-    # while sharing dependency caches via symlinks only.
+                shutil.rmtree(wrapper_link)
+        wrapper_link.symlink_to(wrapper_target, target_is_directory=True)
+    # Isolate GRADLE_USER_HOME from ~/.gradle/gradle.properties and ~/.gradle/init.d.
     write_secret(
         gradle_user_home / "gradle.properties",
         (
@@ -525,7 +547,10 @@ def build_android(engine, root, project, scratch, output, version, build):
         isolated_props.parent.mkdir(parents=True, exist_ok=True)
         write_secret(isolated_props, payload)
         cache_root = Path(env.get("GRADLE_USER_HOME") or (Path.home() / ".gradle")).expanduser().resolve()
-        gradle_user_home = prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root)
+        dedicated_home = os.getenv("ARCSMITHS_ISOLATED_GRADLE_HOME", "").strip() or None
+        gradle_user_home = prepare_isolated_gradle_user_home(
+            scratch, isolated_home, cache_root, dedicated_home=dedicated_home
+        )
         env["GRADLE_USER_HOME"] = str(gradle_user_home)
         existing_opts = [
             tok for tok in shlex.split(env.get("GRADLE_OPTS", ""))

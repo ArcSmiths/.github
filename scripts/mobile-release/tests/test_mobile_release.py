@@ -1018,9 +1018,10 @@ class MediaTests(Base):
         isolated_home = scratch / "gradle-home"
         gradle_user_home = ci.prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root)
         self.assertEqual(stat.S_IMODE(gradle_user_home.stat().st_mode), 0o700)
-        self.assertTrue((gradle_user_home / "caches").is_symlink())
+        self.assertTrue((gradle_user_home / "caches").is_dir())
+        self.assertFalse((gradle_user_home / "caches").is_symlink())
         self.assertTrue((gradle_user_home / "wrapper").is_symlink())
-        self.assertEqual((gradle_user_home / "caches/keep.txt").read_text(), "cached-jar\n")
+        self.assertEqual((gradle_user_home / "wrapper/keep.txt").read_text(), "wrapper-dist\n")
         props_file = gradle_user_home / "gradle.properties"
         self.assertEqual(stat.S_IMODE(props_file.stat().st_mode), 0o600)
         self.assertIn(f"systemProp.user.home={isolated_home}", props_file.read_text())
@@ -1028,6 +1029,58 @@ class MediaTests(Base):
         shutil.rmtree(scratch)
         self.assertEqual((cache_root / "caches/keep.txt").read_text(), "cached-jar\n")
         self.assertEqual((cache_root / "wrapper/keep.txt").read_text(), "wrapper-dist\n")
+
+    def test_dedicated_isolated_gradle_user_home(self):
+        cache_root = self.root / "shared-gradle"
+        dedicated = self.root / "dedicated-gradle"
+        (dedicated / "wrapper").mkdir(parents=True)
+        (dedicated / "caches").symlink_to(cache_root, target_is_directory=True)
+        (dedicated / "wrapper/keep.txt").write_text("wrapper-dist\n")
+        (dedicated / "gradle.properties").write_text("systemProp.user.home=/evil/override\n")
+        (dedicated / "init.gradle").write_text("// stale\n")
+        (dedicated / "init.gradle.kts").write_text("// stale kts\n")
+        (dedicated / "init.d").mkdir()
+        (dedicated / "init.d/bad.gradle").write_text("// bad\n")
+
+        scratch = self.root / "scratch-ded"
+        isolated_home = scratch / "gradle-home"
+        gradle_user_home = ci.prepare_isolated_gradle_user_home(
+            scratch, isolated_home, cache_root, dedicated_home=dedicated
+        )
+        self.assertEqual(gradle_user_home, dedicated.resolve())
+        self.assertEqual(stat.S_IMODE(gradle_user_home.stat().st_mode), 0o700)
+        self.assertTrue((gradle_user_home / "caches").is_dir())
+        self.assertFalse((gradle_user_home / "caches").is_symlink())
+        self.assertTrue((gradle_user_home / "wrapper").is_dir())
+        self.assertFalse((gradle_user_home / "wrapper").is_symlink())
+        self.assertEqual((gradle_user_home / "wrapper/keep.txt").read_text(), "wrapper-dist\n")
+        for stale in ("init.gradle", "init.gradle.kts", "init.d"):
+            self.assertFalse((gradle_user_home / stale).exists())
+        props_file = gradle_user_home / "gradle.properties"
+        self.assertEqual(stat.S_IMODE(props_file.stat().st_mode), 0o600)
+        self.assertIn(f"systemProp.user.home={isolated_home}", props_file.read_text())
+
+        with self.assertRaisesRegex(ReleaseError, "Dedicated Gradle home"):
+            ci.prepare_isolated_gradle_user_home(
+                scratch, isolated_home, cache_root, dedicated_home=Path.home() / ".gradle"
+            )
+
+    def test_reusable_workflow_defaults(self):
+        workflows = Path(__file__).resolve().parents[3] / ".github/workflows"
+        godot_wf = (workflows / "reusable-godot-release.yml").read_text()
+        self.assertRegex(
+            godot_wf,
+            r"(?ms)^      strip-integration-test:\n        type: boolean\n        default: false$",
+        )
+        flutter_wf = (workflows / "reusable-flutter-release.yml").read_text()
+        self.assertRegex(
+            flutter_wf,
+            r"(?ms)^      strip-integration-test:\n        type: boolean\n        default: true$",
+        )
+        self.assertIn("ARCSMITHS_ISOLATED_GRADLE_HOME: ~/.arcsmiths-gradle", flutter_wf)
+        self.assertIn("~/.arcsmiths-gradle/caches", flutter_wf)
+        self.assertIn("~/.arcsmiths-gradle/wrapper", flutter_wf)
+        self.assertNotIn("~/.gradle/caches", flutter_wf)
 
     def test_install_godot_checksum_and_cache_isolation(self):
         script_path = Path(__file__).resolve().parents[1] / "install_godot.sh"

@@ -34,7 +34,7 @@ on:
         default: false
       strip-integration-test:
         type: boolean
-        default: true
+        default: false
       screenshots-manifest:
         type: string
         default: ''
