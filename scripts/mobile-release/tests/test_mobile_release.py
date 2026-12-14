@@ -192,9 +192,51 @@ class AppleTests(Base):
                     [{"attributes": {"version": "12"}}] if path.endswith("builds") and state
                     else [apple_version(state)] if path.endswith("appStoreVersions") and state else []))
                 result = asc.plan(api, "app", "1.0.0", 16, 18)
-                self.assertEqual(result, {"marketing_version": expected, "build_number": 19,
-                                          "asc_latest_state": state, "bumped": state == "READY_FOR_SALE"})
+                self.assertEqual(result, {
+                    "marketing_version": expected,
+                    "build_number": 19,
+                    "asc_latest_state": state,
+                    "bumped": state == "READY_FOR_SALE",
+                    "last_published_version": "2.4" if state == "READY_FOR_SALE" else None,
+                    "last_published_at": None,
+                })
         self.assertEqual(asc.plan(None, "app", "1.0", 20)["build_number"], 21)
+
+    def test_plan_published_baseline_picks_later_timestamp(self):
+        v1 = {
+            "id": "v1",
+            "attributes": {
+                "versionString": "1.1.37",
+                "appStoreState": "READY_FOR_SALE",
+                "createdDate": "2026-12-12T21:46:14Z",
+            },
+        }
+        v2 = {
+            "id": "v2",
+            "attributes": {
+                "versionString": "1.1.38",
+                "appStoreState": "WAITING_FOR_REVIEW",
+                "createdDate": "2026-12-14T14:05:06Z",
+            },
+        }
+        api = SimpleNamespace(
+            list=lambda path, **kw: [{"attributes": {"version": "170"}}] if path.endswith("builds") else [v2, v1],
+            call=lambda method, path: {"data": {"attributes": {"uploadedDate": "2026-12-13T08:47:41Z"}}},
+        )
+        result = asc.plan(api, "app", "1.1.38", 170, 160)
+        self.assertEqual(result["last_published_version"], "1.1.37")
+        self.assertEqual(result["last_published_at"], "2026-12-13T08:47:41Z")
+
+        initial_api = SimpleNamespace(
+            list=lambda path, **kw: [{"attributes": {"version": "7"}}] if path.endswith("builds") else [
+                {"id": "v0", "attributes": {"versionString": "1.0.0", "appStoreState": "PREPARE_FOR_SUBMISSION",
+                                            "createdDate": "2026-12-10T00:00:00Z"}}
+            ],
+            call=lambda method, path: self.fail("Should not fetch build for unsubmitted version"),
+        )
+        initial = asc.plan(initial_api, "app", "1.0.0", 1, 0)
+        self.assertIsNone(initial["last_published_version"])
+        self.assertIsNone(initial["last_published_at"])
 
     def test_verify_bundle_and_ipa(self):
         app = self.root / "Test.app"
@@ -506,6 +548,95 @@ class MediaTests(Base):
         self.assertIn("Feature - details", result["apple"])
         for value in ("hidden", chr(0x2014), "abcde123", "foo.dart"):
             self.assertNotIn(value, result["apple"])
+
+    def test_notes_filters_internal_paths_and_preserves_slash_words(self):
+        cleaned = release_notes.clean("Fix open/close hours and [skip-help-sync] beaded abc1234 in app/lib/foo.dart (#42)")
+        self.assertIn("open/close", cleaned)
+        self.assertIn("beaded", cleaned)
+        self.assertNotIn("skip-help-sync", cleaned)
+        self.assertNotIn("abc1234", cleaned)
+        self.assertNotIn("foo.dart", cleaned)
+        self.assertNotIn("#42", cleaned)
+
+        commits = [
+            {
+                "subject": "fix(android): give R8 4G heap and cap/auto-shutdown Kotlin daemon",
+                "body": "",
+                "files": ["mobile/android/gradle.properties"],
+            },
+            {
+                "subject": "chore(help): update help fixtures [skip-help-sync]",
+                "body": "",
+                "files": ["mobile/tool/run_help_fixtures.py", "mobile/README.md"],
+            },
+            {
+                "subject": "feat(mobile): let staff change appointment duration without notifying clients (#110)",
+                "body": "Keep duration edits inline\n\nCo-Authored-By: Example <a@example.com>",
+                "files": ["mobile/lib/features/bookings/widgets/duration_sheet.dart", "mobile/test/duration_test.dart"],
+            },
+        ]
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            out = release_notes.generate_notes(commits, path_prefixes=("mobile",))
+        self.assertIn("let staff change appointment duration", out["apple"])
+        self.assertNotIn("R8", out["apple"])
+        self.assertNotIn("Kotlin", out["apple"])
+        self.assertNotIn("help fixtures", out["apple"])
+
+        only_internal = release_notes.generate_notes(commits[:2], path_prefixes=("mobile",))
+        self.assertEqual(only_internal["apple"], release_notes.MAINTENANCE_FALLBACK)
+        self.assertEqual(only_internal["play"], release_notes.MAINTENANCE_FALLBACK)
+
+    def test_notes_gemini_structured_json_and_model_fallback(self):
+        seen_paths = []
+
+        def route(method, path, headers, body):
+            seen_paths.append(path)
+            self.assertEqual(headers.get("X-Goog-Api-Key"), "test-key")
+            if "gemini-3-flash-preview" in path:
+                return 404, {"error": {"code": 404}}
+            payload = {
+                "apple": "## What's New\n• **Edit** appointment duration cleanly.\n- Tune Gradle heap\n- Open single day off",
+                "play": "- Edit appointment duration " + chr(0x2014) + " cleanly. - Open a specific day off.\n" + ("- Extra detail word. " * 25),
+            }
+            return 200, {"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]}
+
+        commits = [{"subject": "feat: adjust appointment hours and duration", "body": "", "files": ["mobile/lib/features/hours/screen.dart"]}]
+        with mock_http(route) as origin, patch.object(release_notes, "GEMINI_API_ORIGIN", origin), \
+                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": ""}):
+            out = release_notes.generate_notes(commits, path_prefixes=("mobile",), app_name="Example App", version="1.2.0")
+        self.assertEqual(len(seen_paths), 2)
+        self.assertIn("- Edit appointment duration cleanly.", out["apple"])
+        self.assertIn("- Open single day off", out["apple"])
+        self.assertNotIn("What's New", out["apple"])
+        self.assertNotIn("Gradle", out["apple"])
+        self.assertNotIn("**", out["apple"])
+        self.assertLessEqual(len(out["play"]), 500)
+        self.assertIn("- Edit appointment duration - cleanly.\n- Open a specific day off.", out["play"])
+        self.assertNotIn("...", out["play"])
+
+    def test_detect_app_name(self):
+        flutter_dir = self.root / "flutter_app"
+        (flutter_dir / "ios/Runner").mkdir(parents=True)
+        (flutter_dir / "ios/Runner/Info.plist").write_bytes(plistlib.dumps({"CFBundleDisplayName": "Example Staff"}))
+        with patch.dict(os.environ, {"APP_NAME": "", "APP_SLUG": "example-staff"}):
+            self.assertEqual(ci.detect_app_name("flutter", flutter_dir), "Example Staff")
+
+        android_only = self.root / "android_only"
+        (android_only / "android/app/src/main").mkdir(parents=True)
+        (android_only / "android/app/src/main/AndroidManifest.xml").write_text(
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+            '<application android:label="Example Android" /></manifest>'
+        )
+        with patch.dict(os.environ, {"APP_NAME": "", "APP_SLUG": "fallback"}):
+            self.assertEqual(ci.detect_app_name("flutter", android_only), "Example Android")
+
+        godot_dir = self.root / "godot_app"
+        godot_dir.mkdir(parents=True)
+        (godot_dir / "project.godot").write_text('config/name="Sample Quest"\n')
+        with patch.dict(os.environ, {"APP_NAME": "", "APP_SLUG": "sample"}):
+            self.assertEqual(ci.detect_app_name("godot", godot_dir), "Sample Quest")
+            with patch.dict(os.environ, {"APP_NAME": "Override Name"}):
+                self.assertEqual(ci.detect_app_name("godot", godot_dir), "Override Name")
 
     def test_dimensions_and_delta(self):
         from PIL import Image

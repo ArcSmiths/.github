@@ -1,5 +1,6 @@
 import argparse
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -127,15 +128,39 @@ def version_tuple(value):
     return tuple(int(part) for part in value.split(".")) + (0,) * (2 - value.count("."))
 
 
+def _parse_iso_timestamp(value):
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _later_iso_timestamp(first, second):
+    first_dt = _parse_iso_timestamp(first)
+    second_dt = _parse_iso_timestamp(second)
+    if first_dt and second_dt:
+        return second if second_dt > first_dt else first
+    return first if first_dt else (second if second_dt else None)
+
+
 def plan(api, app_id, local_version, local_build, android_build=0):
     latest = None
+    last_published = None
     ios_build = 0
     if api:
         builds = api.list(f"/v1/apps/{app_id}/builds", limit=200)
         ios_build = max((int(build["attributes"]["version"]) for build in builds
                          if str(build["attributes"].get("version", "")).isdigit()), default=0)
-        latest = max(versions(api, app_id), default=None,
+        all_versions = versions(api, app_id)
+        latest = max(all_versions, default=None,
                      key=lambda item: version_tuple(item["attributes"]["versionString"]))
+        published = [item for item in all_versions
+                     if (item.get("attributes") or {}).get("appStoreState") in BUMP_STATES]
+        last_published = max(published, default=None,
+                             key=lambda item: version_tuple(item["attributes"]["versionString"]))
     attributes = latest["attributes"] if latest else {}
     state = attributes.get("appStoreState")
     version = attributes.get("versionString", local_version)
@@ -143,8 +168,28 @@ def plan(api, app_id, local_version, local_build, android_build=0):
     if bumped:
         major, minor, patch = version_tuple(version)
         version = f"{major}.{minor}.{patch + 1}"
-    return {"marketing_version": version, "build_number": max(ios_build, android_build, local_build) + 1,
-            "asc_latest_state": state, "bumped": bumped}
+    last_published_version = None
+    last_published_at = None
+    if last_published:
+        published_attrs = last_published.get("attributes") or {}
+        last_published_version = published_attrs.get("versionString")
+        created_at = published_attrs.get("createdDate")
+        build_uploaded_at = None
+        if last_published.get("id") and hasattr(api, "call"):
+            try:
+                build_resp = api.call("GET", f"/v1/appStoreVersions/{last_published['id']}/build")
+                build_uploaded_at = ((build_resp.get("data") or {}).get("attributes") or {}).get("uploadedDate")
+            except (APIError, ReleaseError):
+                build_uploaded_at = None
+        last_published_at = _later_iso_timestamp(created_at, build_uploaded_at)
+    return {
+        "marketing_version": version,
+        "build_number": max(ios_build, android_build, local_build) + 1,
+        "asc_latest_state": state,
+        "bumped": bumped,
+        "last_published_version": last_published_version,
+        "last_published_at": last_published_at,
+    }
 
 
 @contextmanager

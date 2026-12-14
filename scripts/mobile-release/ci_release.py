@@ -3,12 +3,14 @@ import base64
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
@@ -135,7 +137,44 @@ def gemini_env():
     env = clean_env()
     if key := os.getenv("GEMINI_API_KEY"):
         env["GEMINI_API_KEY"] = key
+    if model := os.getenv("GEMINI_MODEL", "").strip():
+        env["GEMINI_MODEL"] = model
     return env
+
+
+def detect_app_name(engine, project):
+    if explicit := os.getenv("APP_NAME", "").strip():
+        return explicit
+    if engine == "flutter":
+        plist_path = project / "ios/Runner/Info.plist"
+        if plist_path.is_file():
+            try:
+                info = plistlib.loads(plist_path.read_bytes())
+                for key in ("CFBundleDisplayName", "CFBundleName"):
+                    val = str(info.get(key) or "").strip()
+                    if val and not val.startswith("$("):
+                        return val
+            except (plistlib.InvalidFileException, OSError, ValueError):
+                pass
+        manifest_path = project / "android/app/src/main/AndroidManifest.xml"
+        if manifest_path.is_file():
+            try:
+                root = ET.parse(manifest_path).getroot()
+                app = root.find("application")
+                if app is not None:
+                    label = app.attrib.get("{http://schemas.android.com/apk/res/android}label", "").strip()
+                    if label and not label.startswith("@"):
+                        return label
+            except (ET.ParseError, OSError):
+                pass
+    else:
+        godot_file = project / "project.godot"
+        if godot_file.is_file():
+            match = re.search(r'(?m)^config/name="([^"]+)"$', godot_file.read_text())
+            if match and match[1].strip():
+                return match[1].strip()
+    slug = os.getenv("APP_SLUG", "").replace("-", " ").replace("_", " ").strip()
+    return slug.title() if slug else project.name
 
 
 def plan(engine, project, output):
@@ -155,9 +194,34 @@ def plan(engine, project, output):
                   "--local-build", str(build), "--android-package", os.environ["ANDROID_PACKAGE"],
                   "--dry-run"], env=plan_env)
     (output / "plan.json").write_bytes(result)
-    base = os.getenv("RELEASE_BASE")
-    script("generate_release_notes.py", "--output", output, *(["--base", base] if base else []),
-           cwd=project, env=gemini_env())
+    plan_data = json.loads(result)
+    repo_root = Path(run(["git", "-C", str(project), "rev-parse", "--show-toplevel"]).decode().strip()).resolve()
+    scoped_paths = []
+    rel_project = project.resolve().relative_to(repo_root).as_posix()
+    if rel_project != ".":
+        scoped_paths.append(rel_project)
+    for name in os.getenv("SHARED_PACKAGES", "").splitlines():
+        if stripped := name.strip():
+            rel_pkg = inside(repo_root, stripped).relative_to(repo_root).as_posix()
+            if rel_pkg != "." and rel_pkg not in scoped_paths:
+                scoped_paths.append(rel_pkg)
+    note_args = [
+        "--output", str(output),
+        "--repo-root", str(repo_root),
+        "--version", plan_data.get("marketing_version", version),
+        "--app-name", detect_app_name(engine, project),
+    ]
+    for scoped_path in scoped_paths:
+        note_args.extend(["--path", scoped_path])
+    if since := plan_data.get("last_published_at"):
+        note_args.extend(["--since", since])
+    if not plan_data.get("last_published_version"):
+        note_args.append("--is-initial-release")
+    if base := os.getenv("RELEASE_BASE"):
+        note_args.extend(["--base", base])
+    if context := os.getenv("RELEASE_NOTES_CONTEXT", "").strip():
+        note_args.extend(["--context", context])
+    script("generate_release_notes.py", *note_args, cwd=project, env=gemini_env())
     media(project, output / "screenshots")
 
 

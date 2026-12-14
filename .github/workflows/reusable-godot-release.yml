@@ -86,6 +86,15 @@ on:
       post-ios-export-command:
         type: string
         default: ''
+      app-name:
+        type: string
+        default: ''
+      release-notes-context:
+        type: string
+        default: ''
+      gemini-model:
+        type: string
+        default: ''
     secrets:
       ASC_KEY_ID:
         required: false
@@ -171,6 +180,10 @@ jobs:
         ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
         PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
         GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        GEMINI_MODEL: ${{ inputs.gemini-model }}
+        APP_SLUG: ${{ inputs.app-slug }}
+        APP_NAME: ${{ inputs.app-name }}
+        RELEASE_NOTES_CONTEXT: ${{ inputs.release-notes-context }}
         RELEASE_BASE: ${{ github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
         RELEASE_DIRECTORY: ${{ inputs.working-directory }}
         APPLE_APP_ID: ${{ inputs.apple-app-id }}
