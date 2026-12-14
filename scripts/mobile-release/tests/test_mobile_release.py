@@ -588,11 +588,14 @@ class MediaTests(Base):
 
     def test_notes_gemini_structured_json_and_model_fallback(self):
         seen_paths = []
+        seen_thinking = {}
 
         def route(method, path, headers, body):
             seen_paths.append(path)
+            payload_in = json.loads(body)
+            seen_thinking[path] = payload_in.get("generationConfig", {}).get("thinkingConfig")
             self.assertEqual(headers.get("X-Goog-Api-Key"), "test-key")
-            if "gemini-3-flash-preview" in path:
+            if "gemini-3-flash-preview" in path or "gemini-3.1-flash-lite" in path:
                 return 404, {"error": {"code": 404}}
             payload = {
                 "apple": "## What's New\n• **Edit** appointment duration cleanly.\n- Tune Gradle heap\n- Open single day off",
@@ -604,7 +607,19 @@ class MediaTests(Base):
         with mock_http(route) as origin, patch.object(release_notes, "GEMINI_API_ORIGIN", origin), \
                 patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": ""}):
             out = release_notes.generate_notes(commits, path_prefixes=("mobile",), app_name="Example App", version="1.2.0")
-        self.assertEqual(len(seen_paths), 2)
+        self.assertEqual(len(seen_paths), 3)
+        self.assertEqual(
+            seen_thinking["/v1beta/models/gemini-3-flash-preview:generateContent"],
+            {"thinkingLevel": "MINIMAL"},
+        )
+        self.assertEqual(
+            seen_thinking["/v1beta/models/gemini-3.1-flash-lite:generateContent"],
+            {"thinkingLevel": "MINIMAL"},
+        )
+        self.assertEqual(
+            seen_thinking["/v1beta/models/gemini-flash-latest:generateContent"],
+            {"thinkingBudget": 0},
+        )
         self.assertIn("- Edit appointment duration cleanly.", out["apple"])
         self.assertIn("- Open single day off", out["apple"])
         self.assertNotIn("What's New", out["apple"])
@@ -613,6 +628,35 @@ class MediaTests(Base):
         self.assertLessEqual(len(out["play"]), 500)
         self.assertIn("- Edit appointment duration - cleanly.\n- Open a specific day off.", out["play"])
         self.assertNotIn("...", out["play"])
+
+    def test_notes_root_dot_path_and_build_prefixes(self):
+        commits = [
+            {
+                "subject": "Build 88: overhaul world buildings and dungeons",
+                "body": "",
+                "files": ["assets/models/castle.glb"],
+            },
+            {
+                "subject": "Release Build 67: fix top-left HUD alignment",
+                "body": "",
+                "files": ["scenes/hud.tscn"],
+            },
+            {
+                "subject": "chore(ci): update workflow",
+                "body": "",
+                "files": [".github/workflows/mobile-release.yml"],
+            },
+        ]
+        filtered = release_notes.filter_commits(commits, path_prefixes=(".",))
+        self.assertEqual(
+            [c["summary"] for c in filtered],
+            ["overhaul world buildings and dungeons", "fix top-left HUD alignment"],
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            out = release_notes.generate_notes(commits, path_prefixes=(".",))
+        self.assertIn("- overhaul world buildings and dungeons", out["apple"])
+        self.assertNotIn("Build 88:", out["apple"])
+        self.assertNotIn("Release Build 67:", out["apple"])
 
     def test_detect_app_name(self):
         flutter_dir = self.root / "flutter_app"

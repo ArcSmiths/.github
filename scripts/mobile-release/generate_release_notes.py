@@ -11,7 +11,7 @@ from release_common import ReleaseError, cli, json_request, run
 GEMINI_API_ORIGIN = "https://generativelanguage.googleapis.com"
 DEFAULT_MODELS = (
     "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-flash-latest",
 )
 MAINTENANCE_FALLBACK = "Bug fixes and performance improvements."
@@ -31,6 +31,10 @@ _INTERNAL_SUBJECT_RE = re.compile(
 )
 _CONVENTIONAL_PREFIX_RE = re.compile(
     r"^(?:feat|fix|perf|improve|enhancement|ui|ux|chore|ci|test|tests|docs|build|refactor|style)(?:\([^)]*\))?!?:\s*",
+    re.I,
+)
+_BUILD_PREFIX_RE = re.compile(
+    r"^(?:(?:release|ship)\s+)?build\s+\d+(?:\s*\([^)]*\))?(?:\s+fixes)?\s*[:\-]\s*",
     re.I,
 )
 _INTERNAL_JARGON_RE = re.compile(
@@ -131,10 +135,18 @@ def candidate_models():
     return models
 
 
+def _thinking_config(model):
+    if model.startswith("gemini-3"):
+        return {"thinkingLevel": "MINIMAL"}
+    if model == "gemini-flash-latest":
+        return {"thinkingBudget": 0}
+    return None
+
+
 def gemini(parts):
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {
+    last_error = None
+    for model in candidate_models():
+        generation_config = {
             "temperature": 0.2,
             "responseMimeType": "application/json",
             "responseSchema": {
@@ -145,10 +157,13 @@ def gemini(parts):
                 },
                 "required": ["apple", "play"],
             },
-        },
-    }
-    last_error = None
-    for model in candidate_models():
+        }
+        if tc := _thinking_config(model):
+            generation_config["thinkingConfig"] = tc
+        payload = {
+            "contents": [{"parts": parts}],
+            "generationConfig": generation_config,
+        }
         try:
             result = json_request(
                 "POST",
@@ -253,7 +268,11 @@ def _clean_body(body):
 
 
 def filter_commits(commits, *, path_prefixes=()):
-    normalized_prefixes = [prefix.strip("/").replace("\\", "/") for prefix in path_prefixes if prefix.strip("/")]
+    normalized_prefixes = [
+        p
+        for p in (prefix.strip().replace("\\", "/").strip("/") for prefix in path_prefixes)
+        if p and p != "."
+    ]
     filtered = []
     seen_summaries = set()
     for commit in commits:
@@ -268,7 +287,8 @@ def filter_commits(commits, *, path_prefixes=()):
             )
             if not scoped or not any(is_user_facing_file(f) for f in scoped):
                 continue
-        summary = clean(_CONVENTIONAL_PREFIX_RE.sub("", subject))
+        cleaned_subject = _BUILD_PREFIX_RE.sub("", _CONVENTIONAL_PREFIX_RE.sub("", subject))
+        summary = clean(cleaned_subject)
         if not summary or _INTERNAL_JARGON_RE.search(summary):
             continue
         if summary in seen_summaries:
@@ -352,6 +372,8 @@ def _build_prompt(commits, *, app_name="", version="", context=""):
         "- Group closely related commits cleanly into concise bullets.\n"
         "- Do NOT add any heading (such as What's New), emojis, Markdown formatting, file paths, commit hashes, "
         "PR or Wave numbers, schema/migration details, CI/Gradle/R8/Kotlin daemon terms, or em dashes.\n"
+        "- Avoid internal, engine, rendering, and build jargon (such as build numbers, PBR, shaders, draw calls, "
+        "LUT, LOD, AO, DSP, OTA patcher, cold boot, or post-quantum) and translate them into plain player or user benefits.\n"
         "- If recent_changes contain no user-facing updates, output a single short sentence such as "
         f"'{MAINTENANCE_FALLBACK}'.\n"
         "- 'apple' may use up to 4000 characters; 'play' MUST stay under 480 characters with complete sentences "
