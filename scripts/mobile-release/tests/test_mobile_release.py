@@ -1085,6 +1085,40 @@ class MediaTests(Base):
         self.assertIn("android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd", flutter_wf)
         self.assertIn("build-tools;36.0.0", flutter_wf)
 
+    def test_patch_gradle_properties_clamps_constrained_memory(self):
+        props = self.root / "constrained.gradle.properties"
+        raw = (
+            "org.gradle.jvmargs=-Xmx8G -XX:MaxMetaspaceSize=4G -XX:ReservedCodeCacheSize=512m -XX:+HeapDumpOnOutOfMemoryError\n"
+            "org.gradle.parallel=true\n"
+            "android.useAndroidX=true\n"
+        )
+        props.write_text(raw)
+        ci.patch_gradle_properties(props, self.root / "iso", memory_limit_bytes=8 * 1024 ** 3)
+        patched = props.read_text()
+        self.assertIn("-Xmx4096m", patched)
+        self.assertNotIn("-Xmx8G", patched)
+        self.assertIn("-XX:MaxMetaspaceSize=640m", patched)
+        self.assertNotIn("-XX:MaxMetaspaceSize=4G", patched)
+        self.assertIn("-XX:ReservedCodeCacheSize=192m", patched)
+        self.assertNotIn("-XX:ReservedCodeCacheSize=512m", patched)
+        self.assertNotIn("HeapDumpOnOutOfMemoryError", patched)
+        self.assertIn("-XX:+ExitOnOutOfMemoryError", patched)
+        self.assertIn("-Dkotlin.daemon.jvm.options=-Xmx768m,-XX:MaxMetaspaceSize=256m,-XX:ReservedCodeCacheSize=128m", patched)
+        self.assertIn("-Dkotlin.daemon.options=autoshutdownIdleSeconds=15", patched)
+        self.assertIn("kotlin.daemon.jvmargs=-Xmx768m -XX:MaxMetaspaceSize=256m -XX:ReservedCodeCacheSize=128m", patched)
+        self.assertIn("org.gradle.parallel=false", patched)
+        self.assertNotIn("org.gradle.parallel=true", patched)
+        self.assertIn("org.gradle.workers.max=2", patched)
+
+        unconstrained = self.root / "unconstrained.gradle.properties"
+        unconstrained.write_text(raw)
+        ci.patch_gradle_properties(unconstrained, self.root / "iso", memory_limit_bytes=32 * 1024 ** 3)
+        unpatched = unconstrained.read_text()
+        self.assertIn("-Xmx8G", unpatched)
+        self.assertIn("-XX:MaxMetaspaceSize=4G", unpatched)
+        self.assertIn("org.gradle.parallel=true", unpatched)
+        self.assertNotIn("org.gradle.workers.max=2", unpatched)
+
     def test_install_godot_checksum_and_cache_isolation(self):
         script_path = Path(__file__).resolve().parents[1] / "install_godot.sh"
         version = "4.7.2"

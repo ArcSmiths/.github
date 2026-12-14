@@ -414,9 +414,80 @@ def prepare_isolated_gradle_user_home(scratch, isolated_home, cache_root, dedica
     return gradle_user_home
 
 
-def patch_gradle_properties(path, isolated_home):
+def _detect_memory_limit_bytes():
+    limits = []
+    for cg_path in (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        if cg_path.is_file():
+            try:
+                raw = cg_path.read_text().strip()
+                if raw and raw != "max":
+                    val = int(raw)
+                    if 0 < val < (1 << 60):
+                        limits.append(val)
+            except (OSError, ValueError):
+                pass
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            if match := re.search(r"(?m)^MemTotal:\s*(\d+)\s*kB$", meminfo.read_text()):
+                limits.append(int(match[1]) * 1024)
+        except (OSError, ValueError):
+            pass
+    return min(limits) if limits else None
+
+
+def _parse_jvm_size_mb(size_text):
+    match = re.fullmatch(r"(\d+)([kmgKMG]?)", size_text.strip())
+    if not match:
+        return None
+    amount = int(match[1])
+    unit = match[2].lower()
+    if unit == "":
+        return amount // (1024 * 1024)
+    if unit == "k":
+        return amount // 1024
+    if unit == "m":
+        return amount
+    if unit == "g":
+        return amount * 1024
+    return None
+
+
+def _clamp_jvm_args(tokens):
+    clamped = []
+    has_xmx = False
+    for tok in tokens:
+        if tok in ("-XX:+HeapDumpOnOutOfMemoryError", "-XX:+ExitOnOutOfMemoryError"):
+            continue
+        if tok.startswith("-Dkotlin.daemon.jvm.options=") or tok.startswith("-Dkotlin.daemon.options="):
+            continue
+        if tok.startswith("-Xmx"):
+            mb = _parse_jvm_size_mb(tok[4:])
+            clamped.append("-Xmx4096m" if (mb is not None and mb > 4096) else tok)
+            has_xmx = True
+        elif tok.startswith("-XX:MaxMetaspaceSize="):
+            mb = _parse_jvm_size_mb(tok.split("=", 1)[1])
+            clamped.append("-XX:MaxMetaspaceSize=640m" if (mb is not None and mb > 640) else tok)
+        elif tok.startswith("-XX:ReservedCodeCacheSize="):
+            mb = _parse_jvm_size_mb(tok.split("=", 1)[1])
+            clamped.append("-XX:ReservedCodeCacheSize=192m" if (mb is not None and mb > 192) else tok)
+        else:
+            clamped.append(tok)
+    if not has_xmx:
+        clamped.append("-Xmx4096m")
+    clamped.extend([
+        "-XX:+ExitOnOutOfMemoryError",
+        "-Dkotlin.daemon.jvm.options=-Xmx768m,-XX:MaxMetaspaceSize=256m,-XX:ReservedCodeCacheSize=128m",
+        "-Dkotlin.daemon.options=autoshutdownIdleSeconds=15",
+    ])
+    return clamped
+
+
+def patch_gradle_properties(path, isolated_home, memory_limit_bytes=None):
     if "\n" in str(isolated_home) or "\r" in str(isolated_home):
         raise ReleaseError("Isolated Gradle home path contains disallowed newline")
+    limit = _detect_memory_limit_bytes() if memory_limit_bytes is None else memory_limit_bytes
+    constrained = limit is not None and limit <= 10 * 1024 * 1024 * 1024
     lines = path.read_text().splitlines() if path.is_file() else []
     updated = []
     found_jvmargs = False
@@ -433,9 +504,15 @@ def patch_gradle_properties(path, isolated_home):
             found_daemon = True
         elif not is_comment and re.match(r"\s*systemProp\.user\.home\s*=", line):
             continue
+        elif constrained and not is_comment and re.match(
+            r"\s*(?:kotlin\.daemon\.jvmargs|org\.gradle\.parallel|org\.gradle\.workers\.max)\s*=", line
+        ):
+            continue
         elif not is_comment and re.match(r"\s*org\.gradle\.jvmargs\s*=", line):
             _, _, value = line.partition("=")
             tokens = [t for t in shlex.split(value) if not t.startswith("-Duser.home=")]
+            if constrained:
+                tokens = _clamp_jvm_args(tokens)
             tokens.append(user_home_prop)
             updated.append("org.gradle.jvmargs=" + " ".join(tokens))
             found_jvmargs = True
@@ -444,7 +521,15 @@ def patch_gradle_properties(path, isolated_home):
     if not found_daemon:
         updated.append("org.gradle.daemon=false")
     if not found_jvmargs:
-        updated.append(f"org.gradle.jvmargs={user_home_prop}")
+        tokens = _clamp_jvm_args([]) if constrained else []
+        tokens.append(user_home_prop)
+        updated.append("org.gradle.jvmargs=" + " ".join(tokens))
+    if constrained:
+        updated.extend([
+            "kotlin.daemon.jvmargs=-Xmx768m -XX:MaxMetaspaceSize=256m -XX:ReservedCodeCacheSize=128m",
+            "org.gradle.parallel=false",
+            "org.gradle.workers.max=2",
+        ])
     updated.append(system_prop_line)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(updated) + "\n")
