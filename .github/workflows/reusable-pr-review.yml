@@ -62,6 +62,7 @@ jobs:
     steps:
       - name: Resolve LLM provider and verify credentials
         id: cfg
+        shell: bash
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -69,75 +70,234 @@ jobs:
           MODEL_INPUT: ${{ inputs.model }}
           REASONING_INPUT: ${{ inputs.reasoning-effort }}
         run: |
-          set -euo pipefail
-          provider="$(printf '%s' "$PROVIDER_INPUT" | tr '[:upper:]' '[:lower:]')"
-          selected=""
-          case "$provider" in
-            openai)
-              if [ -n "$OPENAI_KEY" ]; then
-                selected="openai"
-              fi
-              ;;
-            gemini)
-              if [ -n "$GEMINI_KEY" ]; then
-                selected="gemini"
-              fi
-              ;;
-            auto|"")
-              if [ -n "$OPENAI_KEY" ]; then
-                selected="openai"
-              elif [ -n "$GEMINI_KEY" ]; then
-                selected="gemini"
-              fi
-              ;;
-            *)
-              echo "::error::Unsupported provider '$PROVIDER_INPUT' (expected auto, openai, or gemini)"
-              exit 1
-              ;;
-          esac
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import ssl
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
 
-          if [ -z "$selected" ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "provider_selected=" >> "$GITHUB_OUTPUT"
-            {
-              echo "### AI PR Code Review skipped"
-              echo ""
-              echo "Configure organization or repository secret \`OPENAI_API_KEY\` or \`GEMINI_API_KEY\` to enable automated OpenCodeReview PR comments."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          ALLOWED_PROVIDERS = {"auto", "", "openai", "gemini"}
+          ALLOWED_REASONING = {"", "none", "minimal", "low", "medium", "high", "xhigh"}
+          DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
+          DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 
-          if [ "$selected" = "openai" ]; then
-            llm_url="https://api.openai.com/v1"
-            llm_model="${MODEL_INPUT:-gpt-5.4}"
-            llm_protocol="openai-responses"
-            reasoning_norm="$(printf '%s' "$REASONING_INPUT" | tr '[:upper:]' '[:lower:]')"
-            case "$reasoning_norm" in
-              "")
-                llm_extra_body="{}"
-                ;;
-              none|minimal|low|medium|high|xhigh)
-                llm_extra_body="{\"reasoning\":{\"effort\":\"$reasoning_norm\"}}"
-                ;;
-              *)
-                echo "::error::Unsupported reasoning-effort '$REASONING_INPUT' (expected empty, none, minimal, low, medium, high, or xhigh)"
-                exit 1
-                ;;
-            esac
-          else
-            llm_url="https://generativelanguage.googleapis.com/v1beta/openai"
-            llm_model="${MODEL_INPUT:-gemini-3-flash-preview}"
-            llm_protocol="openai"
-            llm_extra_body="{}"
-          fi
+          def build_ssl_context() -> ssl.SSLContext:
+              cafile = os.getenv("SSL_CERT_FILE", "").strip()
+              if not cafile or not Path(cafile).is_file():
+                  cafile = ""
+                  try:
+                      import certifi  # type: ignore
+                      candidate = certifi.where()
+                      if Path(candidate).is_file():
+                          cafile = candidate
+                  except ImportError:
+                      pass
+              if not cafile and Path("/etc/ssl/cert.pem").is_file():
+                  cafile = "/etc/ssl/cert.pem"
+              return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
 
-          echo "enabled=true" >> "$GITHUB_OUTPUT"
-          echo "provider_selected=$selected" >> "$GITHUB_OUTPUT"
-          echo "llm_url=$llm_url" >> "$GITHUB_OUTPUT"
-          echo "llm_protocol=$llm_protocol" >> "$GITHUB_OUTPUT"
-          echo "llm_model=$llm_model" >> "$GITHUB_OUTPUT"
-          echo "llm_extra_body=$llm_extra_body" >> "$GITHUB_OUTPUT"
-          echo "Using provider=$selected protocol=$llm_protocol model=$llm_model"
+          SSL_CONTEXT = build_ssl_context()
+
+          def sanitize_code(raw: object) -> str:
+              cleaned = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(raw or "")).strip("_")
+              return cleaned[:64] or "unknown"
+
+          def extract_error_code(raw_body: str) -> str:
+              if not raw_body.strip():
+                  return "empty_error"
+              try:
+                  parsed = json.loads(raw_body)
+              except Exception:
+                  return "non_json_error"
+              if isinstance(parsed, list):
+                  parsed = parsed[0] if parsed else {}
+              if not isinstance(parsed, dict):
+                  return "unknown"
+              err = parsed.get("error", parsed)
+              if isinstance(err, dict):
+                  for field in ("code", "type", "status"):
+                      val = err.get(field)
+                      if val not in (None, ""):
+                          return sanitize_code(val)
+              return "unknown"
+
+          def probe_endpoint(url: str, api_key: str, payload: dict) -> tuple[bool, int | None, str]:
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={
+                      "Authorization": f"Bearer {api_key}",
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15, context=SSL_CONTEXT) as resp:
+                      return (resp.status == 200, resp.status, "ok")
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode("utf-8", errors="replace")
+                  return (False, exc.code, extract_error_code(body))
+              except Exception as exc:
+                  return (False, None, sanitize_code(type(exc).__name__))
+
+          def append_file(env_name: str, lines: list[str]) -> None:
+              target = os.getenv(env_name, "").strip()
+              if not target:
+                  return
+              with Path(target).open("a", encoding="utf-8") as fh:
+                  for line in lines:
+                      fh.write(line + "\n")
+
+          def write_skip(provider_label: str) -> None:
+              append_file("GITHUB_OUTPUT", ["enabled=false", "provider_selected="])
+              append_file(
+                  "GITHUB_STEP_SUMMARY",
+                  [
+                      "### AI PR Code Review skipped",
+                      "",
+                      provider_label,
+                  ],
+              )
+
+          provider_raw = os.getenv("PROVIDER_INPUT", "auto")
+          provider = provider_raw.strip().lower()
+          if provider not in ALLOWED_PROVIDERS:
+              print(f"::error::Unsupported provider '{provider_raw}' (expected auto, openai, or gemini)")
+              sys.exit(1)
+
+          reasoning_raw = os.getenv("REASONING_INPUT", "")
+          reasoning_norm = reasoning_raw.strip().lower()
+          if reasoning_norm not in ALLOWED_REASONING:
+              print(
+                  f"::error::Unsupported reasoning-effort '{reasoning_raw}' "
+                  "(expected empty, none, minimal, low, medium, high, or xhigh)"
+              )
+              sys.exit(1)
+
+          model_input = os.getenv("MODEL_INPUT", "").strip()
+          if "\n" in model_input or "\r" in model_input:
+              print("::error::Model override cannot contain newline characters")
+              sys.exit(1)
+
+          openai_key = os.getenv("OPENAI_KEY", "").strip()
+          gemini_key = os.getenv("GEMINI_KEY", "").strip()
+          openai_base = os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE).strip().rstrip("/") or DEFAULT_OPENAI_BASE
+          gemini_base = os.getenv("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE).strip().rstrip("/") or DEFAULT_GEMINI_BASE
+
+          if provider == "openai":
+              openai_model = model_input or "gpt-5.4"
+              if not openai_key:
+                  write_skip("Configure organization or repository secret `OPENAI_API_KEY` to enable OpenAI PR Code Review.")
+                  sys.exit(0)
+              ok, status, code = probe_endpoint(
+                  f"{openai_base}/responses",
+                  openai_key,
+                  {"model": openai_model, "input": "ping", "max_output_tokens": 16},
+              )
+              if not ok:
+                  print(f"::error::OpenAI preflight failed (status={status}, code={code}) with provider=openai.")
+                  sys.exit(1)
+              selected = "openai"
+          elif provider == "gemini":
+              gemini_model = model_input or "gemini-3-flash-preview"
+              if not gemini_key:
+                  write_skip("Configure organization or repository secret `GEMINI_API_KEY` to enable Gemini PR Code Review.")
+                  sys.exit(0)
+              ok, status, code = probe_endpoint(
+                  f"{gemini_base}/chat/completions",
+                  gemini_key,
+                  {"model": gemini_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
+              )
+              if not ok:
+                  print(f"::error::Gemini preflight failed (status={status}, code={code}) with provider=gemini.")
+                  sys.exit(1)
+              selected = "gemini"
+          else:
+              openai_model = model_input if (model_input and not model_input.lower().startswith("gemini")) else "gpt-5.4"
+              gemini_model = model_input if (model_input and model_input.lower().startswith("gemini")) else "gemini-3-flash-preview"
+              if not openai_key and not gemini_key:
+                  write_skip(
+                      "Configure organization or repository secret `OPENAI_API_KEY` or `GEMINI_API_KEY` "
+                      "to enable automated OpenCodeReview PR comments."
+                  )
+                  sys.exit(0)
+              if openai_key:
+                  ok_oa, st_oa, code_oa = probe_endpoint(
+                      f"{openai_base}/responses",
+                      openai_key,
+                      {"model": openai_model, "input": "ping", "max_output_tokens": 16},
+                  )
+                  if ok_oa:
+                      selected = "openai"
+                  elif gemini_key:
+                      print(
+                          f"::warning::OpenAI preflight failed (status={st_oa}, code={code_oa}); "
+                          f"falling back to Gemini ({gemini_model})."
+                      )
+                      ok_gm, st_gm, code_gm = probe_endpoint(
+                          f"{gemini_base}/chat/completions",
+                          gemini_key,
+                          {"model": gemini_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
+                      )
+                      if not ok_gm:
+                          print(
+                              f"::error::OpenAI preflight failed (status={st_oa}, code={code_oa}) and "
+                              f"Gemini fallback failed (status={st_gm}, code={code_gm})."
+                          )
+                          sys.exit(1)
+                      selected = "gemini"
+                      append_file(
+                          "GITHUB_STEP_SUMMARY",
+                          [
+                              f"AI PR Code Review: OpenAI preflight failed (status={st_oa}, code={code_oa}); "
+                              f"using Gemini fallback ({gemini_model})."
+                          ],
+                      )
+                  else:
+                      print(
+                          f"::error::OpenAI preflight failed (status={st_oa}, code={code_oa}) "
+                          "and GEMINI_API_KEY is not configured."
+                      )
+                      sys.exit(1)
+              else:
+                  ok_gm, st_gm, code_gm = probe_endpoint(
+                      f"{gemini_base}/chat/completions",
+                      gemini_key,
+                      {"model": gemini_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
+                  )
+                  if not ok_gm:
+                      print(f"::error::Gemini preflight failed (status={st_gm}, code={code_gm}).")
+                      sys.exit(1)
+                  selected = "gemini"
+
+          if selected == "openai":
+              llm_url = openai_base
+              llm_model = openai_model
+              llm_protocol = "openai-responses"
+              llm_extra_body = json.dumps({"reasoning": {"effort": reasoning_norm}}, separators=(",", ":")) if reasoning_norm else "{}"
+          else:
+              llm_url = gemini_base
+              llm_model = gemini_model
+              llm_protocol = "openai"
+              llm_extra_body = "{}"
+
+          append_file(
+              "GITHUB_OUTPUT",
+              [
+                  "enabled=true",
+                  f"provider_selected={selected}",
+                  f"llm_url={llm_url}",
+                  f"llm_protocol={llm_protocol}",
+                  f"llm_model={llm_model}",
+                  f"llm_extra_body={llm_extra_body}",
+              ],
+          )
+          print(f"Using provider={selected} protocol={llm_protocol} model={llm_model}")
+          PY
 
       - name: Stage default organization review rules
         id: rules

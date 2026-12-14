@@ -56,3 +56,5 @@ jobs:
         run: python3 -m unittest discover -s scripts/mobile-release/tests -v
       - name: Test runner router tooling
         run: python3 -m unittest discover -s scripts/runner-router -p 'test_*.py' -v
+      - name: Test PR review provider resolver
+        run: python3 -m unittest discover -s scripts/pr-review -p 'test_*.py' -v
