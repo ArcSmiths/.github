@@ -8,7 +8,7 @@ on:
         type: string
         default: 'auto'
       model:
-        description: Optional model override (empty chooses gpt-5.4 for OpenAI or gemini-3-flash-preview for Gemini)
+        description: Optional model override (empty chooses gpt-5.4 for OpenAI or gemini-3.5-flash-lite with fallback for Gemini)
         type: string
         default: ''
       effort:
@@ -84,6 +84,7 @@ jobs:
           ALLOWED_REASONING = {"", "none", "minimal", "low", "medium", "high", "xhigh"}
           DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
           DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+          GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview")
 
           def build_ssl_context() -> ssl.SSLContext:
               cafile = os.getenv("SSL_CERT_FILE", "").strip()
@@ -144,6 +145,25 @@ jobs:
               except Exception as exc:
                   return (False, None, sanitize_code(type(exc).__name__))
 
+          def probe_gemini_candidates(base_url: str, api_key: str, candidates: list[str]) -> tuple[str | None, int | None, str]:
+              last_st: int | None = None
+              last_code = "unknown"
+              for idx, candidate in enumerate(candidates):
+                  ok, st, code = probe_endpoint(
+                      f"{base_url}/chat/completions",
+                      api_key,
+                      {"model": candidate, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
+                  )
+                  if ok:
+                      return (candidate, st, code)
+                  last_st, last_code = st, code
+                  if idx + 1 < len(candidates):
+                      print(
+                          f"::warning::Gemini model '{candidate}' preflight failed "
+                          f"(status={st}, code={code}); trying next fallback model."
+                      )
+              return (None, last_st, last_code)
+
           def append_file(env_name: str, lines: list[str]) -> None:
               target = os.getenv(env_name, "").strip()
               if not target:
@@ -203,22 +223,24 @@ jobs:
                   sys.exit(1)
               selected = "openai"
           elif provider == "gemini":
-              gemini_model = model_input or "gemini-3-flash-preview"
+              candidates = [model_input] if model_input else list(GEMINI_FALLBACK_MODELS)
               if not gemini_key:
                   write_skip("Configure organization or repository secret `GEMINI_API_KEY` to enable Gemini PR Code Review.")
                   sys.exit(0)
-              ok, status, code = probe_endpoint(
-                  f"{gemini_base}/chat/completions",
-                  gemini_key,
-                  {"model": gemini_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
-              )
-              if not ok:
+              gemini_model, status, code = probe_gemini_candidates(gemini_base, gemini_key, candidates)
+              if not gemini_model:
                   print(f"::error::Gemini preflight failed (status={status}, code={code}) with provider=gemini.")
                   sys.exit(1)
               selected = "gemini"
           else:
               openai_model = model_input if (model_input and not model_input.lower().startswith("gemini")) else "gpt-5.4"
-              gemini_model = model_input if (model_input and model_input.lower().startswith("gemini")) else "gemini-3-flash-preview"
+              if model_input and model_input.lower().startswith("gemini"):
+                  gemini_candidates = [model_input] + [
+                      m for m in GEMINI_FALLBACK_MODELS if m.lower() != model_input.lower()
+                  ]
+              else:
+                  gemini_candidates = list(GEMINI_FALLBACK_MODELS)
+              gemini_model = gemini_candidates[0]
               if not openai_key and not gemini_key:
                   write_skip(
                       "Configure organization or repository secret `OPENAI_API_KEY` or `GEMINI_API_KEY` "
@@ -236,19 +258,16 @@ jobs:
                   elif gemini_key:
                       print(
                           f"::warning::OpenAI preflight failed (status={st_oa}, code={code_oa}); "
-                          f"falling back to Gemini ({gemini_model})."
+                          f"falling back to Gemini ({gemini_candidates[0]})."
                       )
-                      ok_gm, st_gm, code_gm = probe_endpoint(
-                          f"{gemini_base}/chat/completions",
-                          gemini_key,
-                          {"model": gemini_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
-                      )
-                      if not ok_gm:
+                      winning_gemini, st_gm, code_gm = probe_gemini_candidates(gemini_base, gemini_key, gemini_candidates)
+                      if not winning_gemini:
                           print(
                               f"::error::OpenAI preflight failed (status={st_oa}, code={code_oa}) and "
                               f"Gemini fallback failed (status={st_gm}, code={code_gm})."
                           )
                           sys.exit(1)
+                      gemini_model = winning_gemini
                       selected = "gemini"
                       append_file(
                           "GITHUB_STEP_SUMMARY",
@@ -264,14 +283,11 @@ jobs:
                       )
                       sys.exit(1)
               else:
-                  ok_gm, st_gm, code_gm = probe_endpoint(
-                      f"{gemini_base}/chat/completions",
-                      gemini_key,
-                      {"model": gemini_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
-                  )
-                  if not ok_gm:
+                  winning_gemini, st_gm, code_gm = probe_gemini_candidates(gemini_base, gemini_key, gemini_candidates)
+                  if not winning_gemini:
                       print(f"::error::Gemini preflight failed (status={st_gm}, code={code_gm}).")
                       sys.exit(1)
+                  gemini_model = winning_gemini
                   selected = "gemini"
 
           if selected == "openai":

@@ -20,7 +20,7 @@ def load_cfg_script() -> str:
 
 
 class _MockLLMServer:
-    def __init__(self, openai_resp: tuple[int, object], gemini_resp: tuple[int, object]):
+    def __init__(self, openai_resp: object, gemini_resp: object):
         self.openai_resp = openai_resp
         self.gemini_resp = gemini_resp
         self.calls: list[dict] = []
@@ -42,11 +42,12 @@ class _MockLLMServer:
                     }
                 )
                 if self.path == "/openai/responses":
-                    status, body = parent.openai_resp
+                    spec = parent.openai_resp
                 elif self.path == "/gemini/chat/completions":
-                    status, body = parent.gemini_resp
+                    spec = parent.gemini_resp
                 else:
-                    status, body = 404, {"error": {"code": "unknown_route"}}
+                    spec = (404, {"error": {"code": "unknown_route"}})
+                status, body = spec(payload) if callable(spec) else spec
                 encoded = json.dumps(body).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -92,8 +93,8 @@ class ReusablePrReviewResolverTests(unittest.TestCase):
         provider: str = "auto",
         model: str = "",
         reasoning: str = "medium",
-        openai_resp: tuple[int, object] = (200, {"id": "resp_1"}),
-        gemini_resp: tuple[int, object] = (200, {"id": "cmpl_1"}),
+        openai_resp: object = (200, {"id": "resp_1"}),
+        gemini_resp: object = (200, {"id": "cmpl_1"}),
     ):
         with _MockLLMServer(openai_resp, gemini_resp) as srv, tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -154,7 +155,7 @@ class ReusablePrReviewResolverTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(out["enabled"], "true")
         self.assertEqual(out["provider_selected"], "gemini")
-        self.assertEqual(out["llm_model"], "gemini-3-flash-preview")
+        self.assertEqual(out["llm_model"], "gemini-3.5-flash-lite")
         self.assertEqual(out["llm_protocol"], "openai")
         self.assertEqual(out["llm_extra_body"], "{}")
         self.assertIn("::warning::", proc.stdout)
@@ -170,7 +171,7 @@ class ReusablePrReviewResolverTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(out["provider_selected"], "gemini")
-        self.assertEqual(out["llm_model"], "gemini-3-flash-preview")
+        self.assertEqual(out["llm_model"], "gemini-3.5-flash-lite")
         self.assertEqual([c["path"] for c in calls], ["/openai/responses", "/gemini/chat/completions"])
 
     def test_auto_fails_safely_when_both_openai_and_gemini_fail(self):
@@ -222,8 +223,33 @@ class ReusablePrReviewResolverTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(out["provider_selected"], "gemini")
-        self.assertEqual(out["llm_model"], "gemini-3-flash-preview")
-        self.assertEqual(calls[1]["payload"]["model"], "gemini-3-flash-preview")
+        self.assertEqual(out["llm_model"], "gemini-3.5-flash-lite")
+        self.assertEqual(calls[1]["payload"]["model"], "gemini-3.5-flash-lite")
+
+    def test_auto_gemini_model_fallback_chain_skips_429_model(self):
+        def gemini_handler(payload):
+            if payload.get("model") == "gemini-3.5-flash-lite":
+                return (429, [{"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"}}])
+            return (200, {"id": "cmpl_lite2"})
+
+        proc, out, summary, calls = self.run_cfg(
+            provider="auto",
+            openai_resp=(429, {"error": {"code": "credit_balance_exhausted"}}),
+            gemini_resp=gemini_handler,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(out["provider_selected"], "gemini")
+        self.assertEqual(out["llm_model"], "gemini-3.1-flash-lite")
+        self.assertEqual(
+            [(c["path"], c["payload"]["model"]) for c in calls],
+            [
+                ("/openai/responses", "gpt-5.4"),
+                ("/gemini/chat/completions", "gemini-3.5-flash-lite"),
+                ("/gemini/chat/completions", "gemini-3.1-flash-lite"),
+            ],
+        )
+        self.assertIn("trying next fallback model", proc.stdout)
+        self.assertIn("gemini-3.1-flash-lite", summary)
 
     def test_invalid_provider_or_reasoning_fails_fast(self):
         proc_p, _out_p, _s1, calls_p = self.run_cfg(provider="bogus")
